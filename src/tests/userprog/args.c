@@ -9,6 +9,12 @@ int main(int argc, char* argv[]) {
   int i;
 
   test_name = "args";
+  // printf("argc = %d\n", argc);
+  // for (i = 0; i <= argc; i++)
+  //   if (argv[i] != NULL)
+  //     printf("argv[%d] = '%s'\n", i, argv[i]);
+  //   else
+  //     printf("argv[%d] = null\n", i);
 
   msg("begin");
   msg("argc = %d", argc);

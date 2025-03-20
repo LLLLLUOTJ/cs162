@@ -81,6 +81,7 @@ int main(void) {
   bss_init();
 
   /* Break command line into arguments and parse options. */
+
   argv = read_command_line();
   argv = parse_options(argv);
 

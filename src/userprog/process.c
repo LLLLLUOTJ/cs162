@@ -23,7 +23,19 @@
 static struct semaphore temporary;
 static thread_func start_process NO_RETURN;
 static thread_func start_pthread NO_RETURN;
-static bool load(const char* file_name, void (**eip)(void), void** esp);
+static struct thread_args {
+  char* argv[128];
+  int argc;
+};
+
+struct child_process {
+  struct list_elem elem;
+  pid_t pid;
+  struct semaphore sema;
+  int status;
+};
+
+static bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_args* args);
 bool setup_thread(void (**eip)(void), void** esp);
 
 /* Initializes user programs in the system by ensuring the main
@@ -62,17 +74,49 @@ pid_t process_execute(const char* file_name) {
     return TID_ERROR;
   strlcpy(fn_copy, file_name, PGSIZE);
 
+  struct thread_args* args = malloc(sizeof(struct thread_args));
+  args->argc = 0;
+  char* token;
+  /* arguments */ 
+  char* save_ptr;
+
+  while ((token = strtok_r(fn_copy, " ", &save_ptr)) != NULL) {
+    args->argv[args->argc] = malloc(strlen(token) + 1);
+    strlcpy(args->argv[args->argc], token, strlen(token) + 1);
+    args->argc++;
+    fn_copy = NULL;
+  }
+  
+  struct child_process* child = malloc(sizeof(struct child_process));
+  if (child == NULL) {
+    free(args);
+    return TID_ERROR;
+  }
+  memset(child, 0, sizeof(struct child_process));
+  // thread_current()->child_lock is initialized to 1
+  // sema_down(&thread_current()->child_lock);
+  list_push_back(&thread_current()->children, &child->elem); // push to children list
+  // sema_up(&thread_current()->child_lock);
   /* Create a new thread to execute FILE_NAME. */
-  tid = thread_create(file_name, PRI_DEFAULT, start_process, fn_copy);
-  if (tid == TID_ERROR)
+  tid = thread_create(args->argv[0], PRI_DEFAULT, start_process, args); // start_process(aux)
+  if (tid == TID_ERROR) {
     palloc_free_page(fn_copy);
+    free(args);
+    free(child);
+    return TID_ERROR;
+  }
+  child->pid = tid;
+  // sema_down(&temporary); 
+  // free(args);
+  // palloc_free_page(fn_copy);
   return tid;
 }
 
 /* A thread function that loads a user process and starts it
    running. */
 static void start_process(void* file_name_) {
-  char* file_name = (char*)file_name_;
+  struct thread_args* args = (struct thread_args*)file_name_;
+  char* file_name = args->argv[0];
   struct thread* t = thread_current();
   struct intr_frame if_;
   bool success, pcb_success;
@@ -99,7 +143,7 @@ static void start_process(void* file_name_) {
     if_.gs = if_.fs = if_.es = if_.ds = if_.ss = SEL_UDSEG;
     if_.cs = SEL_UCSEG;
     if_.eflags = FLAG_IF | FLAG_MBS;
-    success = load(file_name, &if_.eip, &if_.esp);
+    success = load(file_name, &if_.eip, &if_.esp, args);
   }
 
   /* Handle failure with succesful PCB malloc. Must free the PCB */
@@ -113,7 +157,7 @@ static void start_process(void* file_name_) {
   }
 
   /* Clean up. Exit on failure or jump to userspace */
-  palloc_free_page(file_name);
+  // palloc_free_page(file_name);
   if (!success) {
     sema_up(&temporary);
     thread_exit();
@@ -138,9 +182,69 @@ static void start_process(void* file_name_) {
 
    This function will be implemented in problem 2-2.  For now, it
    does nothing. */
-int process_wait(pid_t child_pid UNUSED) {
+int process_wait(pid_t child_pid UNUSED) { // procrss_wait(process_execute(task))
   sema_down(&temporary);
+  // // direct child
+  // struct list_elem* e;
+  // struct child_process* child;
+  // sema_down(&thread_current()->child_lock);
+  // for (e = list_begin(&thread_current()->children); e != list_end(&thread_current()->children); e = list_next(e)) {
+  //   child = list_entry(e, struct child_process, elem);
+  //   if (child->pid == child_pid) {
+  //     sema_up(&thread_current()->child_lock);
+  //     int status = child->status;
+  //     list_remove(e);
+  //     free(child);
+  //     return status;
+  //   }
+  // }
+  // sema_up(&thread_current()->child_lock);
+  // return -1;
   return 0;
+}
+
+int proess_fork(void) {
+  struct thread* t = thread_current();
+  struct thread* child = palloc_get_page(0);
+  if (child == NULL) {
+    return -1;
+  }
+  // copy the PCB
+  child->pcb = malloc(sizeof(struct process));
+  if (child->pcb == NULL) {
+    palloc_free_page(child);
+    return -1;
+  }
+  child->pcb->pagedir = pagedir_create();
+  if (child->pcb->pagedir == NULL) {
+    palloc_free_page(child);
+    return -1;
+  }
+  // copy page table
+  if (!pagedir_set_page(child->pcb->pagedir, child, child, true)) {
+    palloc_free_page(child);
+    return -1;
+  }
+
+  child->pcb->main_thread = child;
+  // copy the name
+  strlcpy(child->name, t->name, sizeof t->name);
+  // copy the stack
+  memcpy(child->stack, t->stack, PGSIZE);
+  if (child->pcb->pagedir == NULL) {
+    palloc_free_page(child);
+    return -1;
+  }
+  // thread create
+  pid_t pid = thread_create(t->name, t->priority, start_process, child);
+
+  // establish parent-child relationship
+  struct child_process* child_process = malloc(sizeof(struct child_process));
+  sema_init(&child_process->sema, 0);
+  child_process->pid = pid;
+  list_push_back(&t->children, &child_process->elem);
+
+  return pid;
 }
 
 /* Free the current process's resources. */
@@ -259,7 +363,7 @@ struct Elf32_Phdr {
 #define PF_W 2 /* Writable. */
 #define PF_R 4 /* Readable. */
 
-static bool setup_stack(void** esp);
+static bool setup_stack(void** esp, struct thread_args* args);
 static bool validate_segment(const struct Elf32_Phdr*, struct file*);
 static bool load_segment(struct file* file, off_t ofs, uint8_t* upage, uint32_t read_bytes,
                          uint32_t zero_bytes, bool writable);
@@ -268,7 +372,7 @@ static bool load_segment(struct file* file, off_t ofs, uint8_t* upage, uint32_t 
    Stores the executable's entry point into *EIP
    and its initial stack pointer into *ESP.
    Returns true if successful, false otherwise. */
-bool load(const char* file_name, void (**eip)(void), void** esp) {
+bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_args* args) {
   struct thread* t = thread_current();
   struct Elf32_Ehdr ehdr;
   struct file* file = NULL;
@@ -348,7 +452,7 @@ bool load(const char* file_name, void (**eip)(void), void** esp) {
   }
 
   /* Set up stack. */
-  if (!setup_stack(esp))
+  if (!setup_stack(esp, args))
     goto done;
 
   /* Start address. */
@@ -464,10 +568,19 @@ static bool load_segment(struct file* file, off_t ofs, uint8_t* upage, uint32_t 
 }
 
 /* Create a minimal stack by mapping a zeroed page at the top of
-   user virtual memory. */
-static bool setup_stack(void** esp) {
+   user virtual memory. 
+                             +----------------+
+                  0xbffffe7c |        3       |
+                  0xbffffe78 |        2       |
+                  0xbffffe74 |        1       |
+stack pointer --> 0xbffffe70 | return address |
+                             +----------------+
+   */
+static bool setup_stack(void** esp, struct thread_args* args) {
   uint8_t* kpage;
   bool success = false;
+  char* argv_addr[args->argc];
+  int i;
 
   kpage = palloc_get_page(PAL_USER | PAL_ZERO);
   if (kpage != NULL) {
@@ -477,6 +590,39 @@ static bool setup_stack(void** esp) {
     else
       palloc_free_page(kpage);
   }
+
+  /* Store the argv strings to the stack */
+  for (i = args->argc - 1; i >= 0; i--) {
+    *esp -= strlen(args->argv[i]) + 1;
+    argv_addr[i] = *esp;
+    memcpy(*esp, args->argv[i], strlen(args->argv[i]) + 1);
+  }
+
+  /* Word align the stack pointer */
+  *esp = (void*)((uintptr_t)(*esp) & 0xfffffffc);
+
+  /* Store the argv addresses to the stack */
+  *esp -= sizeof(char*);
+  *(char**)*esp = NULL; // argv[argc] = NULL
+
+  for (i = args->argc - 1; i >= 0; i--) {
+    *esp -= sizeof(char*);
+    *(char**)*esp = argv_addr[i];
+  }
+
+  /* Store argv */
+  char** argv = *esp;
+  *esp -= sizeof(char**);
+  *(char***)*esp = argv;
+
+  /* Store argc */
+  *esp -= sizeof(int);
+  *(int*)*esp = args->argc;
+
+  /* Store return address */
+  *esp -= sizeof(void*);
+  *(void**)*esp = NULL;
+
   return success;
 }
 

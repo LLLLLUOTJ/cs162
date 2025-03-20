@@ -89,7 +89,8 @@ struct thread {
   uint8_t* stack;            /* Saved stack pointer. */
   int priority;              /* Priority. */
   struct list_elem allelem;  /* List element for all threads list. */
-
+  struct list children;      /* List of child processes */
+  struct semaphore child_lock; /* Lock for child processes */
   /* Shared between thread.c and synch.c. */
   struct list_elem elem; /* List element. */
 
