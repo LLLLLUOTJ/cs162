@@ -27,6 +27,8 @@ struct process {
   uint32_t* pagedir;          /* Page directory. */
   char process_name[16];      /* Name of the main thread */
   struct thread* main_thread; /* Pointer to main thread */
+  struct file* fd_table[128]; /* File descriptor table */
+  int fd_count;               /* Number of file descriptors */
 };
 
 void userprog_init(void);
@@ -44,5 +46,8 @@ tid_t pthread_execute(stub_fun, pthread_fun, void*);
 tid_t pthread_join(tid_t);
 void pthread_exit(void);
 void pthread_exit_main(void);
+
+int setup_fd(struct file*);
+struct file* get_file(int);
 
 #endif /* userprog/process.h */

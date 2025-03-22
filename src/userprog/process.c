@@ -203,6 +203,37 @@ int process_wait(pid_t child_pid UNUSED) { // procrss_wait(process_execute(task)
   return 0;
 }
 
+/* 
+fd alloc 
+for pcb->fd_count
+    pcb->fd_table[fd] = file
+    current->fd = fd
+*/
+int setup_fd(struct file* file) {
+  struct process* pcb = thread_current()->pcb;
+  if (pcb->fd_count == 128) {
+    return -1;
+  }
+  for (int i = 2; i < 128; i++) {
+    if (pcb->fd_table[i] == NULL) {
+      pcb->fd_table[i] = file;
+      pcb->fd_count++;
+      thread_current()->fd = i;
+      return i;
+    }
+  }
+  NOT_REACHED();
+}
+
+/* file* from fd */
+struct file* get_file(int fd) {
+  struct process* pcb = thread_current()->pcb;
+  if (fd < 2 || fd >= 128) {
+    return NULL;
+  }
+  return pcb->fd_table[fd];
+}
+
 int proess_fork(void) {
   struct thread* t = thread_current();
   struct thread* child = palloc_get_page(0);
@@ -576,6 +607,22 @@ static bool load_segment(struct file* file, off_t ofs, uint8_t* upage, uint32_t 
 stack pointer --> 0xbffffe70 | return address |
                              +----------------+
    */
+
+/*
+  Stack acutally looks like this:
+  +----------------+
+  |     argv[0]    | <- argv[0] = 0xbffffe7c
+  |     argv[1]    | <- argv[1] = 0xbffffe78
+  |     argv[2]    | <- argv[2] = 0xbffffe74
+  |     argv[3]    | <- argv[3] = 0xbffffe70
+  |       ...      |
+  |   argv[n - 1]  | <- argv[n] = 0xbffffe70 - 4 * n
+  |      null      | <- argv[n + 1] = 0xbffffe70 - 4 * (n + 1)
+  |      argv      | <- argv = 0xbffffe70 - 4 * (n + 2) (pointer to argv)
+  |      argc      | <- argc = 0xbffffe70 - 4 * (n + 3)
+  | return address |
+  +----------------+
+*/
 static bool setup_stack(void** esp, struct thread_args* args) {
   uint8_t* kpage;
   bool success = false;

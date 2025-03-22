@@ -10,6 +10,7 @@ struct file {
   bool deny_write;     /* Has file_deny_write() been called? */
 };
 
+
 /* Opens a file for the given INODE, of which it takes ownership,
    and returns the new file.  Returns a null pointer if an
    allocation fails or if INODE is null. */
@@ -131,4 +132,9 @@ void file_seek(struct file* file, off_t new_pos) {
 off_t file_tell(struct file* file) {
   ASSERT(file != NULL);
   return file->pos;
+}
+
+/* Create */
+bool create(const char* file, unsigned initial_size) {
+  return inode_create(file, initial_size);
 }
