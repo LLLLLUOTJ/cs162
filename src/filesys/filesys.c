@@ -7,9 +7,12 @@
 #include "filesys/inode.h"
 #include "filesys/directory.h"
 #include <stdbool.h>
+#include "threads/synch.h"
 
 /* Partition that contains the file system. */
 struct block* fs_device;
+
+struct rw_lock filesys_lock;
 
 static void do_format(void);
 
@@ -27,6 +30,7 @@ void filesys_init(bool format) {
     do_format();
 
   free_map_open();
+  rw_lock_init(&filesys_lock);
 }
 
 /* Shuts down the file system module, writing any unwritten data
@@ -39,12 +43,14 @@ void filesys_done(void) { free_map_close(); }
    or if internal memory allocation fails. */
 bool filesys_create(const char* name, off_t initial_size) {
   block_sector_t inode_sector = 0;
+  rw_lock_acquire(&filesys_lock, RW_WRITER);
   struct dir* dir = dir_open_root();
   bool success = (dir != NULL && free_map_allocate(1, &inode_sector) &&
                   inode_create(inode_sector, initial_size) && dir_add(dir, name, inode_sector));
   if (!success && inode_sector != 0)
     free_map_release(inode_sector, 1);
   dir_close(dir);
+  rw_lock_release(&filesys_lock, RW_WRITER);
 
   return success;
 }
@@ -54,15 +60,20 @@ bool filesys_create(const char* name, off_t initial_size) {
    otherwise.
    Fails if no file named NAME exists,
    or if an internal memory allocation fails. */
-struct file* filesys_open(const char* name) {
+struct file* filesys_open(const char* name, bool executable) {
+  // printf("filesys_open: name=%s, exec=%d\n", name, executable);
+  rw_lock_acquire(&filesys_lock, RW_READER);
   struct dir* dir = dir_open_root();
   struct inode* inode = NULL;
 
   if (dir != NULL)
     dir_lookup(dir, name, &inode);
   dir_close(dir);
+  rw_lock_release(&filesys_lock, RW_READER);
+  if (inode == NULL)
+    return NULL;
 
-  return file_open(inode);
+  return file_open(inode, executable);
 }
 
 /* Deletes the file named NAME.
@@ -70,9 +81,11 @@ struct file* filesys_open(const char* name) {
    Fails if no file named NAME exists,
    or if an internal memory allocation fails. */
 bool filesys_remove(const char* name) {
+  rw_lock_acquire(&filesys_lock, RW_WRITER);
   struct dir* dir = dir_open_root();
   bool success = dir != NULL && dir_remove(dir, name);
   dir_close(dir);
+  rw_lock_release(&filesys_lock, RW_WRITER);
 
   return success;
 }

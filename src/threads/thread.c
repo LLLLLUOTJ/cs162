@@ -110,16 +110,11 @@ void thread_init(void) {
   list_init(&fifo_ready_list);
   list_init(&all_list);
 
-  struct list children;
-  list_init(&children);
-
   /* Set up a thread structure for the running thread. */
   initial_thread = running_thread();
   init_thread(initial_thread, "main", PRI_DEFAULT);
   initial_thread->status = THREAD_RUNNING;
   initial_thread->tid = allocate_tid();
-  initial_thread->children = children;
-  sema_init(&initial_thread->child_lock, 1);
 }
 
 /* Starts preemptive thread scheduling by enabling interrupts.
@@ -128,7 +123,7 @@ void thread_start(void) {
   /* Create the idle thread. */
   struct semaphore idle_started;
   sema_init(&idle_started, 0);
-  thread_create("idle", PRI_MIN, idle, &idle_started);
+  thread_create("idle", PRI_MIN, idle, &idle_started, NULL);
 
   /* Start preemptive thread scheduling. */
   intr_enable();
@@ -178,7 +173,7 @@ void thread_print_stats(void) {
    The code provided sets the new thread's `priority' member to
    PRIORITY, but no actual priority scheduling is implemented.
    Priority scheduling is the goal of Problem 1-3. */
-tid_t thread_create(const char* name, int priority, thread_func* function, void* aux) {
+tid_t thread_create(const char* name, int priority, thread_func* function, void* aux, struct thread* parent) {
   struct thread* t;
   struct kernel_thread_frame* kf;
   struct switch_entry_frame* ef;
@@ -195,6 +190,7 @@ tid_t thread_create(const char* name, int priority, thread_func* function, void*
   /* Initialize thread. */
   init_thread(t, name, priority);
   tid = t->tid = allocate_tid();
+  t->parent = parent;
 
   /* Stack frame for kernel_thread(). */
   kf = alloc_frame(t, sizeof *kf);
@@ -435,6 +431,9 @@ static void init_thread(struct thread* t, const char* name, int priority) {
   t->priority = priority;
   t->pcb = NULL;
   t->magic = THREAD_MAGIC;
+  t->is_fork = false;
+  list_init(&t->children);
+  sema_init(&t->child_lock, 1);
 
   old_level = intr_disable();
   list_push_back(&all_list, &t->allelem);

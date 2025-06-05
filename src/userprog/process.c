@@ -20,23 +20,48 @@
 #include "threads/thread.h"
 #include "threads/vaddr.h"
 
-static struct semaphore temporary;
+#define MAGIC 0x464c457f
+// static struct semaphore temporary;
 static thread_func start_process NO_RETURN;
 static thread_func start_pthread NO_RETURN;
 static struct thread_args {
+  unsigned magic;
   char* argv[128];
   int argc;
+};
+
+static struct fork_args {
+  struct thread* parent;
+  struct semaphore* sema;
+  struct intr_frame* if_copy;
 };
 
 struct child_process {
   struct list_elem elem;
   pid_t pid;
-  struct semaphore sema;
   int status;
+  struct semaphore wait_sema;
+  bool is_fork;
 };
 
 static bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_args* args);
 bool setup_thread(void (**eip)(void), void** esp);
+
+
+struct child_process* get_child_process(pid_t pid, struct thread* parent) {
+  struct list_elem* e;
+  struct child_process* child = NULL;
+
+  sema_down(&parent->child_lock);
+  for (e = list_begin(&parent->children); e != list_end(&parent->children); e = list_next(e)) {
+    child = list_entry(e, struct child_process, elem);
+    if (child->pid == pid) {
+      break;
+    }
+  }
+  sema_up(&parent->child_lock);
+  return child;
+}
 
 /* Initializes user programs in the system by ensuring the main
    thread has a minimal PCB so that it can execute and wait for
@@ -66,7 +91,7 @@ pid_t process_execute(const char* file_name) {
   char* fn_copy;
   tid_t tid;
 
-  sema_init(&temporary, 0);
+  // sema_init(&temporary, 0);
   /* Make a copy of FILE_NAME.
      Otherwise there's a race between the caller and load(). */
   fn_copy = palloc_get_page(0);
@@ -75,6 +100,7 @@ pid_t process_execute(const char* file_name) {
   strlcpy(fn_copy, file_name, PGSIZE);
 
   struct thread_args* args = malloc(sizeof(struct thread_args));
+  args->magic = MAGIC;
   args->argc = 0;
   char* token;
   /* arguments */ 
@@ -93,12 +119,16 @@ pid_t process_execute(const char* file_name) {
     return TID_ERROR;
   }
   memset(child, 0, sizeof(struct child_process));
+  sema_init(&child->wait_sema, 0);
+  child->status = -1; // -1 means not exited yet
+  child->is_fork = false;
   // thread_current()->child_lock is initialized to 1
-  // sema_down(&thread_current()->child_lock);
-  list_push_back(&thread_current()->children, &child->elem); // push to children list
-  // sema_up(&thread_current()->child_lock);
+  struct thread* t = thread_current();
+  sema_down(&t->child_lock);
+  list_push_back(&t->children, &child->elem); // push to children list
+  sema_up(&t->child_lock);
   /* Create a new thread to execute FILE_NAME. */
-  tid = thread_create(args->argv[0], PRI_DEFAULT, start_process, args); // start_process(aux)
+  tid = thread_create(args->argv[0], PRI_DEFAULT, start_process, args, t); // start_process(aux)
   if (tid == TID_ERROR) {
     palloc_free_page(fn_copy);
     free(args);
@@ -106,9 +136,6 @@ pid_t process_execute(const char* file_name) {
     return TID_ERROR;
   }
   child->pid = tid;
-  // sema_down(&temporary); 
-  // free(args);
-  // palloc_free_page(fn_copy);
   return tid;
 }
 
@@ -131,6 +158,12 @@ static void start_process(void* file_name_) {
     // does not try to activate our uninitialized pagedir
     new_pcb->pagedir = NULL;
     t->pcb = new_pcb;
+
+    // Initialize the file descriptor table
+    for (int i = 0; i < 128; i++) {
+      new_pcb->fd_table[i] = NULL;
+    }
+    new_pcb->fd_count = 0;
 
     // Continue initializing the PCB as normal
     t->pcb->main_thread = t;
@@ -159,7 +192,7 @@ static void start_process(void* file_name_) {
   /* Clean up. Exit on failure or jump to userspace */
   // palloc_free_page(file_name);
   if (!success) {
-    sema_up(&temporary);
+    // sema_up(&temporary);
     thread_exit();
   }
 
@@ -182,25 +215,27 @@ static void start_process(void* file_name_) {
 
    This function will be implemented in problem 2-2.  For now, it
    does nothing. */
-int process_wait(pid_t child_pid UNUSED) { // procrss_wait(process_execute(task))
-  sema_down(&temporary);
-  // // direct child
-  // struct list_elem* e;
-  // struct child_process* child;
-  // sema_down(&thread_current()->child_lock);
-  // for (e = list_begin(&thread_current()->children); e != list_end(&thread_current()->children); e = list_next(e)) {
-  //   child = list_entry(e, struct child_process, elem);
-  //   if (child->pid == child_pid) {
-  //     sema_up(&thread_current()->child_lock);
-  //     int status = child->status;
-  //     list_remove(e);
-  //     free(child);
-  //     return status;
-  //   }
-  // }
-  // sema_up(&thread_current()->child_lock);
-  // return -1;
-  return 0;
+int process_wait(pid_t child_pid) { // procrss_wait(process_execute(task))
+  // sema_down(&temporary);
+  // direct child
+  struct list_elem* e;
+  struct child_process* child;
+  struct thread* t = thread_current();
+  child = get_child_process(child_pid, t);
+  if (child == NULL) {
+    return -1;
+  }
+  // wait for child to exit
+  sema_down(&child->wait_sema);
+  // remove child from list
+  sema_down(&thread_current()->child_lock);
+  list_remove(&child->elem);
+  sema_up(&thread_current()->child_lock);
+  // get status
+  int status = child->status;
+  free(child);
+  // sema_up(&temporary);
+  return status;
 }
 
 /* 
@@ -231,57 +266,182 @@ struct file* get_file(int fd) {
   if (fd < 2 || fd >= 128) {
     return NULL;
   }
+  if (pcb->fd_table[fd] == NULL) {
+    return NULL;
+  }
   return pcb->fd_table[fd];
 }
 
-int proess_fork(void) {
+static bool copy_page_table(uint32_t* pd, uint32_t* new_pd) {
+  for (uint8_t* upage = 0; upage < PHYS_BASE; upage += PGSIZE) {
+    void* kpage = pagedir_get_page(pd, upage);
+    if (kpage != NULL) {
+      // Copy the page to the new page directory
+      void* new_kpage = palloc_get_page(PAL_USER);
+      if (new_kpage == NULL) {
+        return false;
+      }
+      memcpy(new_kpage, kpage, PGSIZE);
+      pagedir_set_page(new_pd, upage, new_kpage, true);
+    }
+  }
+}
+
+static void do_iret(void* if_) {
+  struct intr_frame* if_copy = (struct intr_frame*)if_;
+  asm volatile("movl %0, %%esp; jmp intr_exit" : : "g"(if_copy) : "memory");
+  NOT_REACHED();
+}
+
+static void do_fork(void* parent) {
+  struct fork_args* args = (struct fork_args*)parent;
+  struct thread* parent_thread = args->parent;
+  struct intr_frame* if_copy = args->if_copy;
+  bool success;
   struct thread* t = thread_current();
-  struct thread* child = palloc_get_page(0);
+  
+  /* Create pagedir */
+  struct process* new_pcb = malloc(sizeof(struct process));
+  success = new_pcb != NULL;
+  if (success) {
+    new_pcb->pagedir = pagedir_create();
+    success = copy_page_table(parent_thread->pcb->pagedir, new_pcb->pagedir);
+    t->pcb = new_pcb;
+    t->pcb->main_thread = t;
+    // Name the new thread
+    strlcpy(new_pcb->process_name, parent_thread->pcb->process_name, sizeof parent_thread->pcb->process_name);
+  }
+  if (success) {
+    new_pcb->fd_count = parent_thread->pcb->fd_count; 
+    memset(new_pcb->fd_table, 0, sizeof(new_pcb->fd_table));
+    // Copy the file descriptor table
+    for (int i = 2; i < 128; i++) { // fd 0 and 1 are stdin and stdout
+      if (parent_thread->pcb->fd_table[i] != NULL) {
+        new_pcb->fd_table[i] = file_reopen(parent_thread->pcb->fd_table[i]);
+        if (new_pcb->fd_table[i] == NULL) {
+          success = false;
+          break;
+        }
+        // Copy the file offset
+        file_seek(new_pcb->fd_table[i], file_tell(parent_thread->pcb->fd_table[i]));
+        new_pcb->fd_count++;
+      }
+    }
+    new_pcb->fd_table[0] = parent_thread->pcb->fd_table[0]; // stdin
+    new_pcb->fd_table[1] = parent_thread->pcb->fd_table[1]; // stdout 
+  }
+  if (success) {
+    void* new_stack = palloc_get_page(PAL_USER);
+    void* old_stack = parent_thread->stack;
+    if (new_stack == NULL) {
+      success = false;
+    } else {
+      t->stack = new_stack;
+      memcpy(new_stack, old_stack, PGSIZE);
+    }
+  }
+  if (!success) {
+    // Free the new PCB and its page directory
+    if (new_pcb != NULL) {
+      if (new_pcb->pagedir != NULL) {
+        pagedir_destroy(new_pcb->pagedir);
+      }
+      free(new_pcb);
+    }
+    // Signal the parent thread that the fork failed
+    sema_up(args->sema);
+    thread_exit();
+  }
+  if_copy->eax = 0; // return 0 to child
+  pagedir_activate(new_pcb->pagedir);
+  sema_up(args->sema);
+  do_iret(if_copy);
+  NOT_REACHED();
+}
+
+pid_t process_fork(void) {
+  struct thread* t = thread_current();
+  t->is_fork = true;
+  struct fork_args* args = malloc(sizeof(struct fork_args));
+  // add child to list
+  struct child_process* child = malloc(sizeof(struct child_process));
   if (child == NULL) {
+    free(args);
     return -1;
   }
-  // copy the PCB
-  child->pcb = malloc(sizeof(struct process));
-  if (child->pcb == NULL) {
-    palloc_free_page(child);
+  memset(child, 0, sizeof(struct child_process));
+  sema_init(&child->wait_sema, 0);
+  child->status = -1; // -1 means not exited yet
+  child->is_fork = true;
+  // thread_current()->child_lock is initialized to 1
+  sema_down(&t->child_lock);
+  list_push_back(&t->children, &child->elem); // push to children list
+  sema_up(&t->child_lock);
+  sema_init(&child->wait_sema, 0);
+  args->parent = t;
+  args->sema = malloc(sizeof(struct semaphore));
+  sema_init(args->sema, 0);
+  args->if_copy = malloc(sizeof(struct intr_frame));
+  memcpy(args->if_copy, &t->if_saved, sizeof(struct intr_frame));
+  tid_t tid = thread_create(t->name, PRI_DEFAULT, do_fork, args, t); // child thread
+  sema_down(args->sema);
+  free(args->sema);
+  free(args->if_copy);
+  free(args);
+  if (tid == TID_ERROR) {
+    free(args);
     return -1;
   }
-  child->pcb->pagedir = pagedir_create();
-  if (child->pcb->pagedir == NULL) {
-    palloc_free_page(child);
-    return -1;
-  }
-  // copy page table
-  if (!pagedir_set_page(child->pcb->pagedir, child, child, true)) {
-    palloc_free_page(child);
-    return -1;
-  }
-
-  child->pcb->main_thread = child;
-  // copy the name
-  strlcpy(child->name, t->name, sizeof t->name);
-  // copy the stack
-  memcpy(child->stack, t->stack, PGSIZE);
-  if (child->pcb->pagedir == NULL) {
-    palloc_free_page(child);
-    return -1;
-  }
-  // thread create
-  pid_t pid = thread_create(t->name, t->priority, start_process, child);
-
-  // establish parent-child relationship
-  struct child_process* child_process = malloc(sizeof(struct child_process));
-  sema_init(&child_process->sema, 0);
-  child_process->pid = pid;
-  list_push_back(&t->children, &child_process->elem);
-
-  return pid;
+  child->pid = tid;
+  return tid;
 }
 
 /* Free the current process's resources. */
-void process_exit(void) {
+void process_exit(int status) {
   struct thread* cur = thread_current();
   uint32_t* pd;
+
+  pid_t pid = cur->tid;
+  struct thread* t = thread_current()->parent;
+  struct child_process* child = get_child_process(pid, t);// actually itself
+
+  // check all the children
+  // waiting for all the children to exit
+  if (cur->is_fork) {
+    sema_down(&cur->child_lock);
+    struct list_elem* e;
+    struct child_process* cur_child;
+    for (e = list_begin(&cur->children); e != list_end(&cur->children); e = list_next(e)) {
+      cur_child = list_entry(e, struct child_process, elem);
+      sema_up(&cur->child_lock);
+      if (cur_child->is_fork) {
+        sema_down(&cur_child->wait_sema);
+        sema_down(&cur->child_lock);
+        list_remove(&cur_child->elem);
+        sema_up(&cur->child_lock);
+      }
+      sema_down(&cur->child_lock);
+    }
+    sema_up(&cur->child_lock);
+  }
+  
+  // itself
+  if (child != NULL) {
+    // set status to status
+    child->status = status;
+    sema_up(&child->wait_sema);
+  }
+  /* Close all open files. */
+  int i = 0;
+  while (cur->pcb->fd_count > 0 && i < 128) {
+    /* Close the file descriptor */
+    if (cur->pcb->fd_table[i] != NULL) {
+      file_close(cur->pcb->fd_table[i]);
+      cur->pcb->fd_table[i] = NULL;
+      cur->pcb->fd_count--;
+    }
+    i++;
+  }
 
   /* If this thread does not have a PCB, don't worry */
   if (cur->pcb == NULL) {
@@ -313,7 +473,7 @@ void process_exit(void) {
   cur->pcb = NULL;
   free(pcb_to_free);
 
-  sema_up(&temporary);
+  // sema_up(&temporary);
   thread_exit();
 }
 
@@ -418,11 +578,12 @@ bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_a
   process_activate();
 
   /* Open executable file. */
-  file = filesys_open(file_name);
+  file = filesys_open(file_name, true);
   if (file == NULL) {
     printf("load: %s: open failed\n", file_name);
     goto done;
   }
+  
 
   /* Read and verify executable header. */
   if (file_read(file, &ehdr, sizeof ehdr) != sizeof ehdr ||
@@ -638,37 +799,55 @@ static bool setup_stack(void** esp, struct thread_args* args) {
       palloc_free_page(kpage);
   }
 
+  if (!success)
+    return false;
+
   /* Store the argv strings to the stack */
   for (i = args->argc - 1; i >= 0; i--) {
-    *esp -= strlen(args->argv[i]) + 1;
+    int len = strlen(args->argv[i]) + 1;
+    // align
+    if ((int)((uintptr_t)*esp & 0xf) - len < 0) {
+      *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
+    }
+    *esp -= len;
     argv_addr[i] = *esp;
     memcpy(*esp, args->argv[i], strlen(args->argv[i]) + 1);
   }
 
-  /* Word align the stack pointer */
-  *esp = (void*)((uintptr_t)(*esp) & 0xfffffffc);
+  if ((int)((uintptr_t)*esp & 0xf) - sizeof(char*) < 0) {
+    *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
+  }
 
   /* Store the argv addresses to the stack */
-  *esp -= sizeof(char*);
+  *esp -= sizeof(char*); // 4 bit
   *(char**)*esp = NULL; // argv[argc] = NULL
 
+  /* Word align the stack pointer */
+  *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
+
+  *esp -= sizeof(char*) * (4 - (args->argc + 2) % 4); // 4 bit, align for below
+
   for (i = args->argc - 1; i >= 0; i--) {
-    *esp -= sizeof(char*);
+    *esp -= sizeof(char*); // 4 bit
     *(char**)*esp = argv_addr[i];
   }
 
+  // *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
+
   /* Store argv */
   char** argv = *esp;
-  *esp -= sizeof(char**);
+  *esp -= sizeof(char**); // 4 bit
   *(char***)*esp = argv;
 
   /* Store argc */
-  *esp -= sizeof(int);
+  *esp -= sizeof(int); // 4 bit
   *(int*)*esp = args->argc;
 
   /* Store return address */
-  *esp -= sizeof(void*);
+  *esp -= sizeof(void*); // 4 bit
   *(void**)*esp = NULL;
+  
+  // *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
 
   return success;
 }

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include "threads/synch.h"
 #include "threads/fixed-point.h"
+#include "threads/interrupt.h"
 
 /* States in a thread's life cycle. */
 enum thread_status {
@@ -93,6 +94,10 @@ struct thread {
   struct semaphore child_lock; /* Lock for child processes */
   /* Shared between thread.c and synch.c. */
   struct list_elem elem; /* List element. */
+  struct thread* parent;
+  bool is_fork; /* Is this thread a fork? */
+
+  struct intr_frame if_saved; /* Information for switching to user mode */
 
 
 #ifdef USERPROG
@@ -128,7 +133,7 @@ void thread_tick(void);
 void thread_print_stats(void);
 
 typedef void thread_func(void* aux);
-tid_t thread_create(const char* name, int priority, thread_func*, void*);
+tid_t thread_create(const char* name, int priority, thread_func*, void*, struct thread* parent);
 
 void thread_block(void);
 void thread_unblock(struct thread*);

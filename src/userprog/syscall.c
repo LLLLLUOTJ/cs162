@@ -8,10 +8,17 @@
 #include "filesys/filesys.h"
 #include "filesys/file.h"
 #include "lib/kernel/console.h"
+#include "threads/vaddr.h"
 
 static void syscall_handler(struct intr_frame*);
 
 void syscall_init(void) { intr_register_int(0x30, 3, INTR_ON, syscall_handler, "syscall"); }
+
+void is_valid_pointer(const void* ptr) {
+  if (ptr == NULL || !is_user_vaddr(ptr) || pagedir_get_page(thread_current()->pcb->pagedir, ptr) == NULL) {
+    exit(-1);
+  }
+}
 
 static int practice(int i) {
   return i + 1;
@@ -23,10 +30,11 @@ static void halt(void) {
 
 static void exit(int status) {
   printf("%s: exit(%d)\n", thread_current()->pcb->process_name, status);
-  process_exit();
+  process_exit(status);
 }
 
 static pid_t exec(const char* cmd_line) {
+  is_valid_pointer(cmd_line);
   pid_t pid = process_execute(cmd_line);
   if (pid == TID_ERROR) {
     return -1;
@@ -39,19 +47,25 @@ static int wait(pid_t pid) {
 }
 
 static pid_t fork(void) {
-  return -1;
+  return process_fork();
 }
 
 static bool create(const char* file, unsigned initial_size) {
+  is_valid_pointer(file);
+  if (file == NULL || initial_size < 0) {
+    exit(-1);
+  }
   return filesys_create(file, initial_size);
 }
 
 static bool remove(const char* file) {
+  is_valid_pointer(file);
   return filesys_remove(file);
 }
 
 static int open(const char* file) {
-  struct file* f = filesys_open(file);
+  is_valid_pointer(file);
+  struct file* f = filesys_open(file, false);
   if (f == NULL) {
     return -1;
   }
@@ -63,14 +77,16 @@ static int filesize(int fd) {
 }
 
 static int read(int fd, void* buffer, unsigned size) {
+  is_valid_pointer(buffer);
   struct file* file = get_file(fd);
-  if (file == NULL) {
+  if (file == NULL || buffer == NULL || size < 0) {
     return -1;
   }
   return file_read(file, buffer, size);
 }
 
 static int write(int fd, const void* buffer, unsigned size) {
+  is_valid_pointer(buffer);
   if (fd == 1) {
     putbuf(buffer, size);
     return size;
@@ -79,7 +95,11 @@ static int write(int fd, const void* buffer, unsigned size) {
   if (file == NULL) {
     return -1;
   }
-  return file_write(file, buffer, size);
+  int bytes_written = file_write(file, buffer, size);
+  if (bytes_written == -1) {
+    exit(-1);
+  }
+  return bytes_written;
 }
 
 static void seek(int fd, unsigned position) {
@@ -92,10 +112,20 @@ static int tell(int fd) {
 
 static void close(int fd) {
   file_close(get_file(fd));
+  if (fd < 2 || fd >= 128) {
+    return;
+  }
+  thread_current()->pcb->fd_table[fd] = NULL;
+  thread_current()->pcb->fd_count--;
+  if (thread_current()->pcb->fd_count < 0) {
+    thread_current()->pcb->fd_count = 0;
+  }
 }
 
-static void syscall_handler(struct intr_frame* f UNUSED) {
+static void syscall_handler(struct intr_frame* f) {
+  is_valid_pointer(f->esp);
   uint32_t* args = ((uint32_t*)f->esp);
+  thread_current()->if_saved = *f;
 
   /*
    * The following print statement, if uncommented, will print out the syscall
@@ -105,57 +135,60 @@ static void syscall_handler(struct intr_frame* f UNUSED) {
    */
 
   /* printf("System call number: %d\n", args[0]); */
+  // printf("System call number: %d\n", args[0]);
 
-  if (args[0] == SYS_EXIT) {// 1
+  if (args[0] == SYS_EXIT) { // 1
+    is_valid_pointer(args + 1);
     f->eax = args[1];
-    // printf("System call number: %d\n", args[0]);
     exit(args[1]);
-  } else if (args[0] == SYS_PRACTICE) {// 13
+  } else if (args[0] == SYS_PRACTICE) { // 13
+    is_valid_pointer(args + 1);
     f->eax = practice(args[1]);
-    printf("System call number: %d\n", args[0]);
-    printf("Practice syscall: %d\n", f->eax);
-  } else if (args[0] == SYS_HALT) {// 0
-    printf("System call number: %d\n", args[0]);
+  } else if (args[0] == SYS_HALT) { // 0
     halt();
-  } else if (args[0] == SYS_EXEC) {// 3
+  } else if (args[0] == SYS_EXEC) { // 2
+    is_valid_pointer(args + 1);
     f->eax = exec((const char*)args[1]);
-    printf("System call number: %d\n", args[0]);
-  } else if (args[0] == SYS_WAIT) {// 4
+  } else if (args[0] == SYS_WAIT) { // 3
+    is_valid_pointer(args + 1);
     f->eax = wait(args[1]);
-    printf("System call number: %d\n", args[0]);
-  } else if (args[0] == SYS_FORK) {// 25
+  } else if (args[0] == SYS_FORK) { // 25
     f->eax = fork();
-    printf("System call number: %d\n", args[0]);
-  } else if (args[0] == SYS_CREATE) {// 4
+  } else if (args[0] == SYS_CREATE) { // 4
+    is_valid_pointer(args + 1);
+    is_valid_pointer(args + 2);
     f->eax = create((const char*)args[1], args[2]);
-    printf("System call number: %d\n", args[0]);
-  } else if (args[0] == SYS_REMOVE) {// 5
+  } else if (args[0] == SYS_REMOVE) { // 5
+    is_valid_pointer(args + 1);
     f->eax = remove((const char*)args[1]);
-    printf("System call number: %d\n", args[0]);
-
-  } else if (args[0] == SYS_OPEN) {// 6
-    printf("System call number: %d\n", args[0]);
+  } else if (args[0] == SYS_OPEN) { // 6
+    is_valid_pointer(args + 1);
     f->eax = open((const char*)args[1]);
-  } else if (args[0] == SYS_FILESIZE) {// 7
-    printf("System call number: %d\n", args[0]);
+  } else if (args[0] == SYS_FILESIZE) { // 7
+    is_valid_pointer(args + 1);
     f->eax = filesize(args[1]);
-  } else if (args[0] == SYS_READ) {// 8
-    printf("System call number: %d\n", args[0]);
+  } else if (args[0] == SYS_READ) { // 8
+    is_valid_pointer(args + 1);
+    is_valid_pointer(args + 2);
+    is_valid_pointer(args + 3);
     f->eax = read(args[1], (void*)args[2], args[3]);
-  } else if (args[0] == SYS_WRITE) {// 9
-    // printf("System call number: %d\n", args[0]);
+  } else if (args[0] == SYS_WRITE) { // 9
+    is_valid_pointer(args + 1);
+    is_valid_pointer(args + 2);
+    is_valid_pointer(args + 3);
     f->eax = write(args[1], (const void*)args[2], args[3]);
-  } else if (args[0] == SYS_SEEK) {// 10
-    printf("System call number: %d\n", args[0]);
+  } else if (args[0] == SYS_SEEK) { // 10
+    is_valid_pointer(args + 1);
+    is_valid_pointer(args + 2);
     seek(args[1], args[2]);
-  } else if (args[0] == SYS_TELL) {// 11
-    printf("System call number: %d\n", args[0]);
+  } else if (args[0] == SYS_TELL) { // 11
+    is_valid_pointer(args + 1);
     f->eax = tell(args[1]);
-  } else if (args[0] == SYS_CLOSE) {// 12
-    printf("System call number: %d\n", args[0]);
+  } else if (args[0] == SYS_CLOSE) { // 12
+    is_valid_pointer(args + 1);
     close(args[1]);
   } else {
     printf("Unknown system call number: %d\n", args[0]);
-    thread_exit();
+    exit(-1);
   }
 }

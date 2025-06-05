@@ -35,5 +35,6 @@ void test_main(void) {
   CHECK(read(new_new_fd, buf, 10) == -1, "You should not be able to read from a closed FD");
   CHECK(read(fd, buf, 10) == -1, "You should not be able to read from a closed FD");
 
+
   quiet = false;
 }

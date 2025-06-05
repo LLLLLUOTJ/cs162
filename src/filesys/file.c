@@ -14,12 +14,15 @@ struct file {
 /* Opens a file for the given INODE, of which it takes ownership,
    and returns the new file.  Returns a null pointer if an
    allocation fails or if INODE is null. */
-struct file* file_open(struct inode* inode) {
+struct file* file_open(struct inode* inode, bool executable) {
   struct file* file = calloc(1, sizeof *file);
   if (inode != NULL && file != NULL) {
     file->inode = inode;
     file->pos = 0;
     file->deny_write = false;
+    if (executable || inode_is_deny(inode)) {
+      file_deny_write(file);
+    }
     return file;
   } else {
     inode_close(inode);
@@ -31,7 +34,7 @@ struct file* file_open(struct inode* inode) {
 /* Opens and returns a new file for the same inode as FILE.
    Returns a null pointer if unsuccessful. */
 struct file* file_reopen(struct file* file) {
-  return file_open(inode_reopen(file->inode));
+  return file_open(inode_reopen(file->inode), file->deny_write);
 }
 
 /* Closes FILE. */
@@ -76,6 +79,10 @@ off_t file_read_at(struct file* file, void* buffer, off_t size, off_t file_ofs) 
    not yet implemented.)
    Advances FILE's position by the number of bytes read. */
 off_t file_write(struct file* file, const void* buffer, off_t size) {
+  /* if deny write */
+  if (file->deny_write) {
+    return 0;
+  }
   off_t bytes_written = inode_write_at(file->inode, buffer, size, file->pos);
   file->pos += bytes_written;
   return bytes_written;
@@ -89,6 +96,9 @@ off_t file_write(struct file* file, const void* buffer, off_t size) {
    not yet implemented.)
    The file's current position is unaffected. */
 off_t file_write_at(struct file* file, const void* buffer, off_t size, off_t file_ofs) {
+  if (file->deny_write) {
+    return 0;
+  }
   return inode_write_at(file->inode, buffer, size, file_ofs);
 }
 
