@@ -120,7 +120,7 @@ void sema_self_test(void) {
   printf("Testing semaphores...");
   sema_init(&sema[0], 0);
   sema_init(&sema[1], 0);
-  thread_create("sema-test", PRI_DEFAULT, sema_test_helper, &sema, NULL);
+  thread_create("sema-test", PRI_DEFAULT, sema_test_helper, &sema);
   for (i = 0; i < 10; i++) {
     sema_up(&sema[0]);
     sema_down(&sema[1]);
@@ -157,7 +157,9 @@ static void sema_test_helper(void* sema_) {
 void lock_init(struct lock* lock) {
   ASSERT(lock != NULL);
 
+  lock->priority = 0; // Initialize lock priority to 0
   lock->holder = NULL;
+  list_init(&lock->waiters);
   sema_init(&lock->semaphore, 1);
 }
 
@@ -173,6 +175,19 @@ void lock_acquire(struct lock* lock) {
   ASSERT(lock != NULL);
   ASSERT(!intr_context());
   ASSERT(!lock_held_by_current_thread(lock));
+
+  if (lock->holder != NULL && lock->holder->priority < thread_current()->priority) {
+    donation_spread(lock, thread_current()->priority);
+  }
+  if (lock->holder != NULL) {
+    list_push_back(&lock->waiters, &thread_current()->elem);
+    thread_current()->lock_waiting = lock;
+    thread_block();
+  }
+  lock->holder = thread_current();
+  list_push_back(&lock->holder->locks_held, &lock->elem);
+  thread_current()->lock_waiting = NULL; // reset waiting lock
+  lock->priority = lock->holder->priority; // set lock priority to holder's priority
 
   sema_down(&lock->semaphore);
   lock->holder = thread_current();
@@ -196,6 +211,36 @@ bool lock_try_acquire(struct lock* lock) {
   return success;
 }
 
+/* Spread the donation priority to the lock holder and its waiting locks.
+   This function is called when a thread tries to acquire a lock that is
+   already held by another thread with a lower priority. It updates the
+   priority of the lock holder and propagates the new priority to any locks
+   that the holder is waiting on. */
+void donation_spread(struct lock* lock, int priority) {
+  if (lock == NULL || lock->holder == NULL) {
+    return;
+  }
+  lock->holder->priority = priority;
+  lock->priority = priority; // update lock priority to the new priority
+  if (lock->holder->lock_waiting != NULL && 
+    lock->holder->lock_waiting != lock) 
+    donation_spread(lock->holder->lock_waiting, priority);
+  return;
+}
+
+// helper function to compare lock priorities and thread priorities
+static bool lock_priority_less(const struct list_elem* a, const struct list_elem* b, void* aux UNUSED) {
+  struct lock* lock_a = list_entry(a, struct lock, elem);
+  struct lock* lock_b = list_entry(b, struct lock, elem);
+  return lock_a->priority < lock_b->priority;
+}
+
+static bool thread_priority_less(const struct list_elem* a, const struct list_elem* b, void* aux UNUSED) {
+  struct thread* thread_a = list_entry(a, struct thread, elem);
+  struct thread* thread_b = list_entry(b, struct thread, elem);
+  return thread_a->priority < thread_b->priority;
+}
+
 /* Releases LOCK, which must be owned by the current thread.
 
    An interrupt handler cannot acquire a lock, so it does not
@@ -204,6 +249,24 @@ bool lock_try_acquire(struct lock* lock) {
 void lock_release(struct lock* lock) {
   ASSERT(lock != NULL);
   ASSERT(lock_held_by_current_thread(lock));
+
+  int old_priority = lock->holder->priority;
+  list_remove(&lock->elem);
+  if (!list_empty(&lock->waiters)) {
+    list_sort(&lock->waiters, thread_priority_less, NULL);
+    struct thread* next_thread = list_entry(list_pop_front(&lock->waiters), struct thread, elem);
+    thread_unblock(next_thread);
+    if (!list_empty(&lock->holder->locks_held)) { // if holder has locks held
+      // 如果线程还持有其他锁, 那么就需要更新到这些锁的最高优先级
+      list_sort(&lock->holder->locks_held, lock_priority_less, NULL);
+      struct lock* next_lock = list_entry(list_front(&lock->holder->locks_held), struct lock, elem);
+      lock->holder->priority = next_lock->priority;
+      lock->priority = next_lock->priority; // update lock priority to the highest of held locks
+    } else {
+      lock->holder->priority = old_priority; // restore old priority if no waiters
+      lock->priority = 0; // reset lock priority
+    }
+  }
 
   lock->holder = NULL;
   sema_up(&lock->semaphore);

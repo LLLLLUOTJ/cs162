@@ -123,7 +123,7 @@ void thread_start(void) {
   /* Create the idle thread. */
   struct semaphore idle_started;
   sema_init(&idle_started, 0);
-  thread_create("idle", PRI_MIN, idle, &idle_started, NULL);
+  thread_create("idle", PRI_MIN, idle, &idle_started);
 
   /* Start preemptive thread scheduling. */
   intr_enable();
@@ -173,7 +173,7 @@ void thread_print_stats(void) {
    The code provided sets the new thread's `priority' member to
    PRIORITY, but no actual priority scheduling is implemented.
    Priority scheduling is the goal of Problem 1-3. */
-tid_t thread_create(const char* name, int priority, thread_func* function, void* aux, struct thread* parent) {
+tid_t thread_create(const char* name, int priority, thread_func* function, void* aux) {
   struct thread* t;
   struct kernel_thread_frame* kf;
   struct switch_entry_frame* ef;
@@ -190,7 +190,7 @@ tid_t thread_create(const char* name, int priority, thread_func* function, void*
   /* Initialize thread. */
   init_thread(t, name, priority);
   tid = t->tid = allocate_tid();
-  t->parent = parent;
+  t->parent = thread_current(); // Set parent to current thread
 
   /* Stack frame for kernel_thread(). */
   kf = alloc_frame(t, sizeof *kf);
@@ -435,6 +435,8 @@ static void init_thread(struct thread* t, const char* name, int priority) {
   list_init(&t->children);
   sema_init(&t->child_lock, 1);
 
+  list_init(&t->locks_held);
+
   old_level = intr_disable();
   list_push_back(&all_list, &t->allelem);
   intr_set_level(old_level);
@@ -563,6 +565,20 @@ static tid_t allocate_tid(void) {
   lock_release(&tid_lock);
 
   return tid;
+}
+
+struct thread* get_thread_by_tid(tid_t tid) {
+  struct thread* t;
+
+  /* Search for the thread with the given tid. */
+  for (struct list_elem* e = list_begin(&all_list); e != list_end(&all_list); e = list_next(e)) {
+    t = list_entry(e, struct thread, allelem);
+    if (t->tid == tid) {
+      return t;
+    }
+  }
+
+  return NULL; // Not found
 }
 
 /* Offset of `stack' member within `struct thread'.

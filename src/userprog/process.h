@@ -22,13 +22,15 @@ typedef void (*stub_fun)(pthread_fun, void*);
    PCB from the TCB. All TCBs in a process will have a pointer
    to the PCB, and the PCB will have a pointer to the main thread
    of the process, which is `special`. */
-struct process {
+struct process {  
   /* Owned by process.c. */
   uint32_t* pagedir;          /* Page directory. */
   char process_name[16];      /* Name of the main thread */
   struct thread* main_thread; /* Pointer to main thread */
   struct file* fd_table[128]; /* File descriptor table */
   int fd_count;               /* Number of file descriptors */
+  struct list children;       /* List of child threads */
+  struct lock* child_lock; /* Lock for child processes */
 };
 
 void userprog_init(void);

@@ -28,7 +28,7 @@ void test_fp_kinit(void) {
   sema_init(&check_done, 0);
   for (int i = 0; i < NUM_VALUES; i++)
     fpu_push(values[i]);
-  thread_create("fpu-init-chk", PRI_DEFAULT, &fpu_init_check, NULL, NULL);
+  thread_create("fpu-init-chk", PRI_DEFAULT, &fpu_init_check, NULL);
   sema_down(&check_done);
   pass();
 }

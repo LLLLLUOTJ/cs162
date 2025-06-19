@@ -20,17 +20,18 @@
 #include "threads/thread.h"
 #include "threads/vaddr.h"
 
+
 #define MAGIC 0x464c457f
 // static struct semaphore temporary;
 static thread_func start_process NO_RETURN;
 static thread_func start_pthread NO_RETURN;
-static struct thread_args {
+struct thread_args {
   unsigned magic;
   char* argv[128];
   int argc;
 };
 
-static struct fork_args {
+struct fork_args {
   struct thread* parent;
   struct semaphore* sema;
   struct intr_frame* if_copy;
@@ -44,11 +45,19 @@ struct child_process {
   bool is_fork;
 };
 
+struct pthread_args {
+  unsigned magic;
+  pthread_fun* fun;
+  stub_fun* stub;
+  void* arg;
+  struct process* pcb; // PCB of the thread
+};
+
 static bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_args* args);
-bool setup_thread(void (**eip)(void), void** esp);
+bool setup_thread(void (**eip)(void), void** esp, stub_fun* stub);
 
 
-struct child_process* get_child_process(pid_t pid, struct thread* parent) {
+static struct child_process* get_child_process(pid_t pid, struct thread* parent) {
   struct list_elem* e;
   struct child_process* child = NULL;
 
@@ -128,7 +137,7 @@ pid_t process_execute(const char* file_name) {
   list_push_back(&t->children, &child->elem); // push to children list
   sema_up(&t->child_lock);
   /* Create a new thread to execute FILE_NAME. */
-  tid = thread_create(args->argv[0], PRI_DEFAULT, start_process, args, t); // start_process(aux)
+  tid = thread_create(args->argv[0], PRI_DEFAULT, start_process, args); // start_process(aux)
   if (tid == TID_ERROR) {
     palloc_free_page(fn_copy);
     free(args);
@@ -164,6 +173,19 @@ static void start_process(void* file_name_) {
       new_pcb->fd_table[i] = NULL;
     }
     new_pcb->fd_count = 0;
+
+    new_pcb->child_lock = malloc(sizeof(struct lock));
+    if (new_pcb->child_lock == NULL) {
+      free(new_pcb);
+      t->pcb = NULL;
+      success = false;
+    }
+
+    if (success) {
+      // Initialize the child lock
+      lock_init(new_pcb->child_lock);
+    }
+    list_init(&new_pcb->children);
 
     // Continue initializing the PCB as normal
     t->pcb->main_thread = t;
@@ -218,7 +240,7 @@ static void start_process(void* file_name_) {
 int process_wait(pid_t child_pid) { // procrss_wait(process_execute(task))
   // sema_down(&temporary);
   // direct child
-  struct list_elem* e;
+  // struct list_elem* e;
   struct child_process* child;
   struct thread* t = thread_current();
   child = get_child_process(child_pid, t);
@@ -273,7 +295,7 @@ struct file* get_file(int fd) {
 }
 
 static bool copy_page_table(uint32_t* pd, uint32_t* new_pd) {
-  for (uint8_t* upage = 0; upage < PHYS_BASE; upage += PGSIZE) {
+  for (uint8_t* upage = 0; upage < (uint8_t*)PHYS_BASE; upage += PGSIZE) {
     void* kpage = pagedir_get_page(pd, upage);
     if (kpage != NULL) {
       // Copy the page to the new page directory
@@ -285,6 +307,7 @@ static bool copy_page_table(uint32_t* pd, uint32_t* new_pd) {
       pagedir_set_page(new_pd, upage, new_kpage, true);
     }
   }
+  return true;
 }
 
 static void do_iret(void* if_) {
@@ -383,7 +406,7 @@ pid_t process_fork(void) {
   sema_init(args->sema, 0);
   args->if_copy = malloc(sizeof(struct intr_frame));
   memcpy(args->if_copy, &t->if_saved, sizeof(struct intr_frame));
-  tid_t tid = thread_create(t->name, PRI_DEFAULT, do_fork, args, t); // child thread
+  tid_t tid = thread_create(t->name, PRI_DEFAULT, do_fork, args); // child thread
   sema_down(args->sema);
   free(args->sema);
   free(args->if_copy);
@@ -469,9 +492,9 @@ void process_exit(int status) {
      Avoid race where PCB is freed before t->pcb is set to NULL
      If this happens, then an unfortuantely timed timer interrupt
      can try to activate the pagedir, but it is now freed memory */
-  struct process* pcb_to_free = cur->pcb;
-  cur->pcb = NULL;
-  free(pcb_to_free);
+  // struct process* pcb_to_free = cur->pcb;
+  // cur->pcb = NULL;
+  // free(pcb_to_free);
 
   // sema_up(&temporary);
   thread_exit();
@@ -814,9 +837,9 @@ static bool setup_stack(void** esp, struct thread_args* args) {
     memcpy(*esp, args->argv[i], strlen(args->argv[i]) + 1);
   }
 
-  if ((int)((uintptr_t)*esp & 0xf) - sizeof(char*) < 0) {
+  // if ((int)((uintptr_t)*esp & 0xf) - sizeof(char*) < 0) {
     *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
-  }
+  // }
 
   /* Store the argv addresses to the stack */
   *esp -= sizeof(char*); // 4 bit
@@ -884,7 +907,29 @@ pid_t get_pid(struct process* p) { return (pid_t)p->main_thread->tid; }
    This function will be implemented in Project 2: Multithreading. For
    now, it does nothing. You may find it necessary to change the
    function signature. */
-bool setup_thread(void (**eip)(void) UNUSED, void** esp UNUSED) { return false; }
+bool setup_thread(void (**eip)(void), void** esp, stub_fun* sf) { 
+  // run in kernel mode
+  uint8_t* kpage;
+  bool success = false;
+
+  /* Allocate a page of memory for the user stack. */
+  kpage = palloc_get_page(PAL_USER | PAL_ZERO);
+  if (kpage != NULL) {
+    /* Install the page at the top of the user stack. */
+    success = install_page(((uint8_t*)PHYS_BASE) - PGSIZE, kpage, true);
+    if (success) {
+      *esp = PHYS_BASE; // Set the initial stack pointer
+    } else {
+      palloc_free_page(kpage);
+    }
+  }
+  if (!success) {
+    return false; // Failed to set up the thread
+  }
+  /* Set the entry point to the start of the thread function. */
+  *eip = (void (*)(void))sf; // Set the entry point to the thread start function
+  return true; // Successfully set up the thread
+}
 
 /* Starts a new thread with a new user stack running SF, which takes
    TF and ARG as arguments on its user stack. This new thread may be
@@ -895,7 +940,20 @@ bool setup_thread(void (**eip)(void) UNUSED, void** esp UNUSED) { return false; 
    This function will be implemented in Project 2: Multithreading and
    should be similar to process_execute (). For now, it does nothing.
    */
-tid_t pthread_execute(stub_fun sf UNUSED, pthread_fun tf UNUSED, void* arg UNUSED) { return -1; }
+tid_t pthread_execute(stub_fun sf, pthread_fun tf, void* arg) {
+  struct pthread_args* args = malloc(sizeof(struct pthread_args));
+  if (args == NULL) {
+    free(args);
+    return TID_ERROR; // Failed to allocate memory for PCB or args
+  }
+  args->magic = MAGIC; 
+  args->fun = &tf;
+  args->stub = &sf;
+  args->arg = arg;
+  args->pcb = thread_current()->pcb; // current process control block
+  
+  return thread_create("pthread", PRI_DEFAULT, start_pthread, args);
+}
 
 /* A thread function that creates a new user thread and starts it
    running. Responsible for adding itself to the list of threads in
@@ -903,7 +961,32 @@ tid_t pthread_execute(stub_fun sf UNUSED, pthread_fun tf UNUSED, void* arg UNUSE
 
    This function will be implemented in Project 2: Multithreading and
    should be similar to start_process (). For now, it does nothing. */
-static void start_pthread(void* exec_ UNUSED) {}
+static void start_pthread(void* exec_) {
+  struct pthread_args* args = (struct pthread_args*)exec_;
+  struct thread* t = thread_current(); // new thread
+  struct intr_frame if_;
+
+  ASSERT(args->magic == MAGIC); // check magic number
+
+  t->pcb = args->pcb; // set the PCB of the new thread
+  lock_acquire(t->pcb->child_lock); // lock the PCB to add the thread
+  list_push_back(&t->pcb->children, &t->pthread_elem); // add to the list of threads in the PCB
+  lock_release(t->pcb->child_lock); // release the PCB lock
+
+  sema_init(&t->join_sema, 0); // initialize the join semaphore
+  /* Initialize interrupt frame. */
+  memset(&if_, 0, sizeof if_);
+  if_.gs = if_.fs = if_.es = if_.ds = if_.ss = SEL_UDSEG;
+  if_.cs = SEL_UCSEG;
+  if_.eflags = FLAG_IF | FLAG_MBS;
+  if (setup_thread(&if_.eip, &if_.esp, args->stub)) {
+    free(args);
+    thread_exit();
+  }
+
+  asm volatile("movl %0, %%esp; jmp intr_exit" : : "g"(&if_) : "memory");
+  NOT_REACHED();
+}
 
 /* Waits for thread with TID to die, if that thread was spawned
    in the same process and has not been waited on yet. Returns TID on
@@ -912,7 +995,20 @@ static void start_pthread(void* exec_ UNUSED) {}
 
    This function will be implemented in Project 2: Multithreading. For
    now, it does nothing. */
-tid_t pthread_join(tid_t tid UNUSED) { return -1; }
+tid_t pthread_join(tid_t tid) { 
+  // run in user mode
+  struct thread* t = get_thread_by_tid(tid);
+  if (t->is_joined) {
+    return TID_ERROR; // already joined
+  }
+  if (t == NULL || t->pcb == NULL || t->pcb->main_thread != thread_current()) {
+    return TID_ERROR; // not a valid thread or not in the same process
+  }
+  // wait for the thread to exit
+  sema_down(&t->join_sema);
+  t->is_joined = true; // mark the thread as joined
+  return tid; 
+}
 
 /* Free the current thread's resources. Most resources will
    be freed on thread_exit(), so all we have to do is deallocate the
@@ -923,7 +1019,18 @@ tid_t pthread_join(tid_t tid UNUSED) { return -1; }
 
    This function will be implemented in Project 2: Multithreading. For
    now, it does nothing. */
-void pthread_exit(void) {}
+void pthread_exit(void) {
+  struct thread* t = thread_current();
+  struct process* pcb = t->pcb;
+
+  /* If this is the main thread, we should not exit. */
+  if (pcb == NULL || pcb->main_thread != t) {
+    thread_exit();
+    NOT_REACHED();
+  }
+
+  pthread_exit_main();
+}
 
 /* Only to be used when the main thread explicitly calls pthread_exit.
    The main thread should wait on all threads in the process to
@@ -933,4 +1040,24 @@ void pthread_exit(void) {}
 
    This function will be implemented in Project 2: Multithreading. For
    now, it does nothing. */
-void pthread_exit_main(void) {}
+void pthread_exit_main(void) {
+  struct process* pcb = thread_current()->pcb;
+
+  lock_acquire(pcb->child_lock); // lock the PCB to remove the main thread
+  while (!list_empty(&pcb->children)) {
+    struct list_elem* e = list_pop_front(&pcb->children);
+    struct thread* t = list_entry(e, struct thread, pthread_elem);
+    if (t->is_joined) continue; // already joined
+    lock_release(pcb->child_lock); // release the PCB lock
+    pthread_join(t->tid); // wait for the thread to exit
+    lock_acquire(pcb->child_lock); // lock the PCB to remove the thread
+  }
+  lock_release(pcb->child_lock); // release the PCB lock
+
+  free(pcb->pagedir); // free the page directory
+  pcb->pagedir = NULL; // set the page directory to NULL
+  free(pcb); // free the PCB
+
+  process_exit(0); // exit the process
+  NOT_REACHED();
+}

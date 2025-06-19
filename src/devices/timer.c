@@ -20,6 +20,13 @@
 /* Number of timer ticks since OS booted. */
 static int64_t ticks;
 
+struct sleep_entry {
+  struct list_elem elem; /* List element for the sleep list. */
+  int64_t wakeup_tick;   /* Tick at which to wake up. */
+  struct thread* thread; /* Thread to wake up. */
+};
+static struct list sleep_list; /* List of sleeping threads. */
+
 /* Number of loops per timer tick.
    Initialized by timer_calibrate(). */
 static unsigned loops_per_tick;
@@ -35,6 +42,7 @@ static void real_time_delay(int64_t num, int32_t denom);
 void timer_init(void) {
   pit_configure_channel(0, 2, TIMER_FREQ);
   intr_register_ext(0x20, timer_interrupt, "8254 Timer");
+  list_init(&sleep_list);
 }
 
 /* Calibrates loops_per_tick, used to implement brief delays. */
@@ -76,11 +84,17 @@ int64_t timer_elapsed(int64_t then) { return timer_ticks() - then; }
 /* Sleeps for approximately TICKS timer ticks.  Interrupts must
    be turned on. */
 void timer_sleep(int64_t ticks) {
-  int64_t start = timer_ticks();
+  
+  struct sleep_entry se;
+  int64_t wakeup = timer_ticks() + ticks;
+  se.thread = thread_current();
+  se.wakeup_tick = wakeup;
 
-  ASSERT(intr_get_level() == INTR_ON);
-  while (timer_elapsed(start) < ticks)
-    thread_yield();
+  enum intr_level old_level = intr_disable();
+  list_push_back(&sleep_list, &se.elem);
+  thread_block();
+  intr_set_level(old_level);
+  
 }
 
 /* Sleeps for approximately MS milliseconds.  Interrupts must be
@@ -128,6 +142,14 @@ void timer_print_stats(void) { printf("Timer: %" PRId64 " ticks\n", timer_ticks(
 /* Timer interrupt handler. */
 static void timer_interrupt(struct intr_frame* args UNUSED) {
   ticks++;
+  while (!list_empty(&sleep_list)) {
+    struct sleep_entry* se = list_entry(list_front(&sleep_list), struct sleep_entry, elem);
+    if (se->wakeup_tick > ticks) {
+      break; // No more threads to wake up yet.
+    }
+    list_pop_front(&sleep_list);
+    thread_unblock(se->thread);
+  }
   thread_tick();
 }
 

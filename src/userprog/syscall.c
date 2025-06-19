@@ -122,6 +122,18 @@ static void close(int fd) {
   }
 }
 
+static tid_t sys_pthread_create(stub_fun sfun, pthread_fun tfun, const void* arg) {
+  return pthread_execute(sfun, tfun, (void*)arg);
+}
+
+static void process_exit_thread() {
+  pthread_exit();
+}
+
+static sys_pthread_join(tid_t tid) {
+  return pthread_join(tid);
+}
+
 static void syscall_handler(struct intr_frame* f) {
   is_valid_pointer(f->esp);
   uint32_t* args = ((uint32_t*)f->esp);
@@ -187,7 +199,34 @@ static void syscall_handler(struct intr_frame* f) {
   } else if (args[0] == SYS_CLOSE) { // 12
     is_valid_pointer(args + 1);
     close(args[1]);
-  } else {
+  } else if (args[0] == SYS_PT_CREATE) { // 14
+    f->eax = sys_pthread_create(thread_create, (pthread_fun)args[1], (const void*)args[2]);
+  } else if (args[0] == SYS_PT_EXIT) { // 15
+    process_exit_thread();
+  } else if (args[0] == SYS_PT_JOIN) { // 16
+    f->eax = sys_pthread_join(args[1]);
+  } else if (args[0] == SYS_LOCK_INIT) { // 17
+    lock_init((struct lock*)args[1]);
+  } else if (args[0] == SYS_LOCK_ACQUIRE) { // 18
+    lock_acquire((struct lock*)args[1]);
+  } else if (args[0] == SYS_LOCK_RELEASE) { // 19
+    lock_release((struct lock*)args[1]);
+  } else if (args[0] == SYS_SEMA_INIT) { // 20
+    sema_init((struct semaphore*)args[1], args[2]);
+  } else if (args[0] == SYS_SEMA_DOWN) { // 21
+    sema_down((struct semaphore*)args[1]);
+  } else if (args[0] == SYS_SEMA_UP) { // 22
+    sema_up((struct semaphore*)args[1]);
+  } else if (args[0] == SYS_GET_TID) { // 23
+    f->eax = thread_current()->tid;
+  } else if (args[0] == SYS_MMAP) { // Project 3, not implemented yet
+    f->eax = -1; // Not implemented
+  } else if (args[0] == SYS_MUNMAP) { // Project 3, not implemented yet
+    f->eax = -1; // Not implemented
+  } else if (args[0] == SYS_CHDIR || args[0] == SYS_MKDIR || args[0] == SYS_READDIR || args[0] == SYS_ISDIR || args[0] == SYS_INUMBER) {
+    f->eax = -1; // Not implemented yet, but you can add these later.
+  }
+  else {
     printf("Unknown system call number: %d\n", args[0]);
     exit(-1);
   }

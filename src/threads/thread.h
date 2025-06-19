@@ -89,6 +89,9 @@ struct thread {
   char name[16];             /* Name (for debugging purposes). */
   uint8_t* stack;            /* Saved stack pointer. */
   int priority;              /* Priority. */
+  int base_priority; /* Base priority for priority donation. */
+  struct lock* lock_waiting; /* Lock this thread is waiting for. */
+  struct list locks_held; /* List of locks held by this thread. */
   struct list_elem allelem;  /* List element for all threads list. */
   struct list children;      /* List of child processes */
   struct semaphore child_lock; /* Lock for child processes */
@@ -99,10 +102,14 @@ struct thread {
 
   struct intr_frame if_saved; /* Information for switching to user mode */
 
+  struct semaphore join_sema; /* Semaphore for joining threads */
+
 
 #ifdef USERPROG
   /* Owned by process.c. */
   struct process* pcb; /* Process control block if this thread is a userprog */
+  struct list_elem pthread_elem; /* List element for pthreads */
+  bool is_joined; /* Is this thread joined? */
   int fd;                    /* File descriptor */
 #endif
 
@@ -120,6 +127,7 @@ enum sched_policy {
 };
 #define SCHED_DEFAULT SCHED_FIFO
 
+
 /* Determines which scheduling policy the kernel should use.
  * Controller by the kernel command-line options
  *  "-sched-default", "-sched-fair", "-sched-mlfqs", "-sched-fifo"
@@ -133,7 +141,7 @@ void thread_tick(void);
 void thread_print_stats(void);
 
 typedef void thread_func(void* aux);
-tid_t thread_create(const char* name, int priority, thread_func*, void*, struct thread* parent);
+tid_t thread_create(const char* name, int priority, thread_func*, void* aux);
 
 void thread_block(void);
 void thread_unblock(struct thread*);
@@ -156,5 +164,7 @@ int thread_get_nice(void);
 void thread_set_nice(int);
 int thread_get_recent_cpu(void);
 int thread_get_load_avg(void);
+
+struct thread* get_thread_by_tid(tid_t tid);
 
 #endif /* threads/thread.h */
