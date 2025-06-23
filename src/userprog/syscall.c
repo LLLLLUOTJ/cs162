@@ -9,13 +9,16 @@
 #include "filesys/file.h"
 #include "lib/kernel/console.h"
 #include "threads/vaddr.h"
+#include <stdlib.h>
+#include "userprog/pagedir.h"
 
 static void syscall_handler(struct intr_frame*);
+static void exit(int status);
 
 void syscall_init(void) { intr_register_int(0x30, 3, INTR_ON, syscall_handler, "syscall"); }
 
-void is_valid_pointer(const void* ptr) {
-  if (ptr == NULL || !is_user_vaddr(ptr) || pagedir_get_page(thread_current()->pcb->pagedir, ptr) == NULL) {
+static void is_valid_pointer(const void* ptr) {
+  if (ptr == NULL || !is_user_vaddr(ptr) || pagedir_get_page(thread_current()->pcb->pagedir, ptr) == (void*)NULL) {
     exit(-1);
   }
 }
@@ -52,7 +55,7 @@ static pid_t fork(void) {
 
 static bool create(const char* file, unsigned initial_size) {
   is_valid_pointer(file);
-  if (file == NULL || initial_size < 0) {
+  if (file == NULL) {
     exit(-1);
   }
   return filesys_create(file, initial_size);
@@ -79,7 +82,7 @@ static int filesize(int fd) {
 static int read(int fd, void* buffer, unsigned size) {
   is_valid_pointer(buffer);
   struct file* file = get_file(fd);
-  if (file == NULL || buffer == NULL || size < 0) {
+  if (file == NULL || buffer == NULL) {
     return -1;
   }
   return file_read(file, buffer, size);
@@ -126,11 +129,11 @@ static tid_t sys_pthread_create(stub_fun sfun, pthread_fun tfun, const void* arg
   return pthread_execute(sfun, tfun, (void*)arg);
 }
 
-static void process_exit_thread() {
+static void process_exit_thread(void) {
   pthread_exit();
 }
 
-static sys_pthread_join(tid_t tid) {
+static tid_t sys_pthread_join(tid_t tid) {
   return pthread_join(tid);
 }
 
@@ -200,11 +203,11 @@ static void syscall_handler(struct intr_frame* f) {
     is_valid_pointer(args + 1);
     close(args[1]);
   } else if (args[0] == SYS_PT_CREATE) { // 14
-    f->eax = sys_pthread_create(thread_create, (pthread_fun)args[1], (const void*)args[2]);
+    f->eax = sys_pthread_create((stub_fun)args[1], (pthread_fun)args[2], (const void*)args[3]);
   } else if (args[0] == SYS_PT_EXIT) { // 15
     process_exit_thread();
   } else if (args[0] == SYS_PT_JOIN) { // 16
-    f->eax = sys_pthread_join(args[1]);
+    f->eax = sys_pthread_join((tid_t)args[1]);
   } else if (args[0] == SYS_LOCK_INIT) { // 17
     lock_init((struct lock*)args[1]);
   } else if (args[0] == SYS_LOCK_ACQUIRE) { // 18

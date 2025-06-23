@@ -210,6 +210,10 @@ tid_t thread_create(const char* name, int priority, thread_func* function, void*
   /* Add to run queue. */
   thread_unblock(t);
 
+  if (t->priority > thread_current()->priority) {
+    thread_yield(); // Yield if the new thread has a higher priority
+  }
+
   return tid;
 }
 
@@ -237,8 +241,21 @@ static void thread_enqueue(struct thread* t) {
 
   if (active_sched_policy == SCHED_FIFO)
     list_push_back(&fifo_ready_list, &t->elem);
+  else if (active_sched_policy == SCHED_PRIO) {
+    list_insert_ordered(&fifo_ready_list, &t->elem, thread_priority_less, NULL);
+  }
+  
   else
     PANIC("Unimplemented scheduling policy value: %d", active_sched_policy);
+}
+
+/* Returns true if T is a valid thread, false otherwise.
+   This function is used to check the validity of a thread
+   pointer. */
+bool thread_priority_less(const struct list_elem* a, const struct list_elem* b, void* aux UNUSED) {
+  struct thread* thread_a = list_entry(a, struct thread, elem);
+  struct thread* thread_b = list_entry(b, struct thread, elem);
+  return thread_a->priority < thread_b->priority;
 }
 
 /* Transitions a blocked thread T to the ready-to-run state.
@@ -258,6 +275,7 @@ void thread_unblock(struct thread* t) {
   ASSERT(t->status == THREAD_BLOCKED);
   thread_enqueue(t);
   t->status = THREAD_READY;
+  
   intr_set_level(old_level);
 }
 
@@ -329,7 +347,54 @@ void thread_foreach(thread_action_func* func, void* aux) {
 }
 
 /* Sets the current thread's priority to NEW_PRIORITY. */
-void thread_set_priority(int new_priority) { thread_current()->priority = new_priority; }
+void thread_set_priority(int new_priority) { 
+  struct thread* cur = thread_current();
+  cur->base_priority = new_priority;
+  // check locks held by the thread
+  if (list_empty(&cur->locks_held)) {
+    cur->priority = new_priority; // no locks held, set priority to base priority
+  } 
+  // else {
+    // if the thread holds locks, we need to check the maximum priority of the locks
+    // struct list_elem* e;
+    // int max_priority = new_priority;
+    // // list_sort(&cur->locks_held, thread_priority_less, NULL);
+    // // e = list_back(&cur->locks_held);
+    // // struct thread* lock_holder = list_entry(e, struct thread, lock_elem);
+    // // if (lock_holder->priority > max_priority) {
+    // //   max_priority = lock_holder->priority; // get the maximum priority of the locks held
+    // // }
+    // int get_priority = thread_get_lower_priority(cur);
+    // if (get_priority != -1) {
+    //   max_priority = get_priority; // get the lowest priority of the locks held
+    // }
+    // cur->priority = max_priority; // set priority to the maximum of base and lock priorities
+  // }
+  thread_need_yield();
+}
+
+// int thread_get_lower_priority(struct thread* t) {
+//   /* Returns the lowest priority of the current thread except itself.
+//      This is used to determine if the thread needs to yield. */
+//   struct list_elem* e;
+//   int lower_priority = -1; // Start with the maximum priority
+//   if (list_empty(&t->locks_held)) {
+//     return t->priority; // No locks held, return current priority
+//   }
+//   list_sort(&t->locks_held, thread_priority_less, NULL);
+//   for (e = list_begin(&t->locks_held); e != list_end(&t->locks_held); e = list_next(e)) {
+//     struct lock* lock = list_entry(e, struct lock, elem);
+//     if (list_empty(&lock->waiters)) {
+//       continue; // No waiters, skip this lock
+//     }
+//     list_sort(&lock->waiters, thread_priority_less, NULL);
+//     struct thread* lock_waiter = list_entry(list_back(&lock->waiters), struct thread, elem);
+//     if (lock_waiter->priority > lower_priority) {
+//       lower_priority = lock_waiter->priority; // Update the lowest priority found
+//     }
+//   }
+//   return lower_priority;
+// }
 
 /* Returns the current thread's priority. */
 int thread_get_priority(void) { return thread_current()->priority; }
@@ -429,13 +494,15 @@ static void init_thread(struct thread* t, const char* name, int priority) {
   strlcpy(t->name, name, sizeof t->name);
   t->stack = (uint8_t*)t + PGSIZE;
   t->priority = priority;
+  t->base_priority = priority;
   t->pcb = NULL;
   t->magic = THREAD_MAGIC;
   t->is_fork = false;
+  // t->child_lock = malloc(sizeof(struct lock));
   list_init(&t->children);
-  sema_init(&t->child_lock, 1);
-
   list_init(&t->locks_held);
+
+  sema_init(&t->join_sema, 0); 
 
   old_level = intr_disable();
   list_push_back(&all_list, &t->allelem);
@@ -463,7 +530,13 @@ static struct thread* thread_schedule_fifo(void) {
 
 /* Strict priority scheduler */
 static struct thread* thread_schedule_prio(void) {
-  PANIC("Unimplemented scheduler policy: \"-sched=prio\"");
+  if (!list_empty(&fifo_ready_list)) {
+    struct list_elem* max_elem = list_max(&fifo_ready_list, thread_priority_less, NULL);
+    list_remove(max_elem);
+    return list_entry(max_elem, struct thread, elem);
+  } else {
+    return idle_thread;
+  }
 }
 
 /* Fair priority scheduler */
@@ -584,3 +657,27 @@ struct thread* get_thread_by_tid(tid_t tid) {
 /* Offset of `stack' member within `struct thread'.
    Used by switch.S, which can't figure it out on its own. */
 uint32_t thread_stack_ofs = offsetof(struct thread, stack);
+
+
+enum sched_policy thread_get_active_sched_policy(void) {
+  return active_sched_policy;
+}
+
+void thread_need_yield(void) {
+  enum intr_level old_level = intr_disable();
+
+  if (active_sched_policy == SCHED_PRIO) {
+    if (!list_empty(&fifo_ready_list)) {
+      struct thread* next_thread = list_entry(list_back(&fifo_ready_list), struct thread, elem);
+      if (thread_get_priority() < next_thread->priority) {
+        thread_yield();
+      }
+    }
+  } else if (active_sched_policy == SCHED_FAIR || active_sched_policy == SCHED_MLFQS) {
+    // Fair scheduling policies may require yielding based on other criteria
+    // Implement as needed
+    ;
+  }
+
+  intr_set_level(old_level);
+}

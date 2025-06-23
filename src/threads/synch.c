@@ -32,6 +32,8 @@
 #include "threads/interrupt.h"
 #include "threads/thread.h"
 
+static void donation_spread(struct lock* lock, int priority);
+
 /* Initializes semaphore SEMA to VALUE.  A semaphore is a
    nonnegative integer along with two atomic operators for
    manipulating it:
@@ -100,12 +102,29 @@ void sema_up(struct semaphore* sema) {
   enum intr_level old_level;
 
   ASSERT(sema != NULL);
-
   old_level = intr_disable();
-  if (!list_empty(&sema->waiters))
-    thread_unblock(list_entry(list_pop_front(&sema->waiters), struct thread, elem));
+  if (!list_empty(&sema->waiters)) {
+    list_sort(&sema->waiters, thread_priority_less, NULL);  
+    thread_unblock(list_entry(list_pop_back(&sema->waiters), struct thread, elem));
+  }
   sema->value++;
+  // old_level = intr_disable();
+  // struct list_elem* e;
+  // struct thread* t;
+  // bool need_yield = false;
+  // if (!list_empty(&sema->waiters)) {
+  //   list_sort(&sema->waiters, thread_priority_less, NULL);
+  //   e = list_pop_back(&sema->waiters);
+  //   t = list_entry(e, struct thread, elem);
+  //   thread_unblock(t);
+  //   if (t->priority > thread_current()->priority) {
+  //     need_yield = true;
+  //   }
+  // }
   intr_set_level(old_level);
+  // if (!intr_context() && thread_get_active_sched_policy() == 1 && need_yield) {
+  //   thread_yield(); // Yield if the unblocked thread has a higher priority
+  // }
 }
 
 static void sema_test_helper(void* sema_);
@@ -173,6 +192,8 @@ void lock_init(struct lock* lock) {
    we need to sleep. */
 void lock_acquire(struct lock* lock) {
   ASSERT(lock != NULL);
+  enum intr_level old_level = intr_disable();
+
   ASSERT(!intr_context());
   ASSERT(!lock_held_by_current_thread(lock));
 
@@ -180,17 +201,17 @@ void lock_acquire(struct lock* lock) {
     donation_spread(lock, thread_current()->priority);
   }
   if (lock->holder != NULL) {
-    list_push_back(&lock->waiters, &thread_current()->elem);
+    list_push_back(&lock->waiters, &thread_current()->lock_elem);
     thread_current()->lock_waiting = lock;
-    thread_block();
   }
+  sema_down(&lock->semaphore); 
   lock->holder = thread_current();
   list_push_back(&lock->holder->locks_held, &lock->elem);
   thread_current()->lock_waiting = NULL; // reset waiting lock
   lock->priority = lock->holder->priority; // set lock priority to holder's priority
 
-  sema_down(&lock->semaphore);
   lock->holder = thread_current();
+  intr_set_level(old_level);
 }
 
 /* Tries to acquires LOCK and returns true if successful or false
@@ -216,7 +237,7 @@ bool lock_try_acquire(struct lock* lock) {
    already held by another thread with a lower priority. It updates the
    priority of the lock holder and propagates the new priority to any locks
    that the holder is waiting on. */
-void donation_spread(struct lock* lock, int priority) {
+static void donation_spread(struct lock* lock, int priority) {
   if (lock == NULL || lock->holder == NULL) {
     return;
   }
@@ -235,12 +256,6 @@ static bool lock_priority_less(const struct list_elem* a, const struct list_elem
   return lock_a->priority < lock_b->priority;
 }
 
-static bool thread_priority_less(const struct list_elem* a, const struct list_elem* b, void* aux UNUSED) {
-  struct thread* thread_a = list_entry(a, struct thread, elem);
-  struct thread* thread_b = list_entry(b, struct thread, elem);
-  return thread_a->priority < thread_b->priority;
-}
-
 /* Releases LOCK, which must be owned by the current thread.
 
    An interrupt handler cannot acquire a lock, so it does not
@@ -249,27 +264,29 @@ static bool thread_priority_less(const struct list_elem* a, const struct list_el
 void lock_release(struct lock* lock) {
   ASSERT(lock != NULL);
   ASSERT(lock_held_by_current_thread(lock));
+  struct thread* cur = thread_current();
 
-  int old_priority = lock->holder->priority;
+  int old_priority = lock->holder->base_priority; // save old priority
   list_remove(&lock->elem);
   if (!list_empty(&lock->waiters)) {
     list_sort(&lock->waiters, thread_priority_less, NULL);
-    struct thread* next_thread = list_entry(list_pop_front(&lock->waiters), struct thread, elem);
-    thread_unblock(next_thread);
+    struct thread* next_thread = list_entry(list_pop_back(&lock->waiters), struct thread, lock_elem);
     if (!list_empty(&lock->holder->locks_held)) { // if holder has locks held
-      // 如果线程还持有其他锁, 那么就需要更新到这些锁的最高优先级
+      // if holder has locks held, update its priority
       list_sort(&lock->holder->locks_held, lock_priority_less, NULL);
-      struct lock* next_lock = list_entry(list_front(&lock->holder->locks_held), struct lock, elem);
+      struct lock* next_lock = list_entry(list_back(&lock->holder->locks_held), struct lock, elem);
       lock->holder->priority = next_lock->priority;
       lock->priority = next_lock->priority; // update lock priority to the highest of held locks
     } else {
       lock->holder->priority = old_priority; // restore old priority if no waiters
       lock->priority = 0; // reset lock priority
     }
-  }
+    // thread_unblock(next_thread);
+  } 
 
   lock->holder = NULL;
   sema_up(&lock->semaphore);
+  thread_need_yield(); // Yield if the lock holder's priority has changed
 }
 
 /* Returns true if the current thread holds LOCK, false

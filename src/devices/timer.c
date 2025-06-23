@@ -7,6 +7,7 @@
 #include "threads/interrupt.h"
 #include "threads/synch.h"
 #include "threads/thread.h"
+#include "threads/malloc.h"
 
 /* See [8254] for hardware details of the 8254 timer chip. */
 
@@ -26,6 +27,14 @@ struct sleep_entry {
   struct thread* thread; /* Thread to wake up. */
 };
 static struct list sleep_list; /* List of sleeping threads. */
+
+static bool sleep_entry_less(const struct list_elem* a,
+                             const struct list_elem* b,
+                             void* aux UNUSED) {
+  struct sleep_entry* sa = list_entry(a, struct sleep_entry, elem);
+  struct sleep_entry* sb = list_entry(b, struct sleep_entry, elem);
+  return sa->wakeup_tick < sb->wakeup_tick;
+}
 
 /* Number of loops per timer tick.
    Initialized by timer_calibrate(). */
@@ -85,13 +94,16 @@ int64_t timer_elapsed(int64_t then) { return timer_ticks() - then; }
    be turned on. */
 void timer_sleep(int64_t ticks) {
   
-  struct sleep_entry se;
+  struct sleep_entry* se = malloc(sizeof(struct sleep_entry));
+  if (se == NULL) {
+    PANIC("Failed to allocate memory for sleep entry.");
+  }
   int64_t wakeup = timer_ticks() + ticks;
-  se.thread = thread_current();
-  se.wakeup_tick = wakeup;
+  se->thread = thread_current();
+  se->wakeup_tick = wakeup;
 
   enum intr_level old_level = intr_disable();
-  list_push_back(&sleep_list, &se.elem);
+  list_insert_ordered(&sleep_list, &se->elem, sleep_entry_less, NULL);
   thread_block();
   intr_set_level(old_level);
   

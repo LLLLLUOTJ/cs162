@@ -90,19 +90,27 @@ struct thread {
   uint8_t* stack;            /* Saved stack pointer. */
   int priority;              /* Priority. */
   int base_priority; /* Base priority for priority donation. */
+
+  // for lock priority donation
   struct lock* lock_waiting; /* Lock this thread is waiting for. */
   struct list locks_held; /* List of locks held by this thread. */
+
   struct list_elem allelem;  /* List element for all threads list. */
   struct list children;      /* List of child processes */
-  struct semaphore child_lock; /* Lock for child processes */
+  struct list_elem child_elem; /* List element for child processes */
+  struct lock* child_lock; /* Lock for child processes */
+  // struct semaphore child_lock; /* Lock for child processes */
   /* Shared between thread.c and synch.c. */
-  struct list_elem elem; /* List element. */
+  struct list_elem elem; /* List element for sema */
+  struct list_elem lock_elem; /* List element for locks held by this thread */
   struct thread* parent;
   bool is_fork; /* Is this thread a fork? */
 
   struct intr_frame if_saved; /* Information for switching to user mode */
 
   struct semaphore join_sema; /* Semaphore for joining threads */
+
+  int exit_status; /* Exit status of the thread */
 
 
 #ifdef USERPROG
@@ -166,5 +174,11 @@ int thread_get_recent_cpu(void);
 int thread_get_load_avg(void);
 
 struct thread* get_thread_by_tid(tid_t tid);
+
+bool thread_priority_less(const struct list_elem* a, const struct list_elem* b, void* aux UNUSED);
+
+enum sched_policy thread_get_active_sched_policy(void);
+
+void thread_need_yield(void);
 
 #endif /* threads/thread.h */
