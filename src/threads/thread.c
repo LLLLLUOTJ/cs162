@@ -11,6 +11,8 @@
 #include "threads/switch.h"
 #include "threads/synch.h"
 #include "threads/vaddr.h"
+#include "threads/fixed-point.h"
+#include "devices/timer.h"
 #ifdef USERPROG
 #include "userprog/process.h"
 #endif
@@ -53,6 +55,9 @@ static long long user_ticks;   /* # of timer ticks in user programs. */
 #define TIME_SLICE 4          /* # of timer ticks to give each thread. */
 static unsigned thread_ticks; /* # of timer ticks since last yield. */
 
+/* MLFQS variables */
+static fixed_point_t load_avg; /* System load average */
+
 static void init_thread(struct thread*, const char* name, int priority);
 static bool is_thread(struct thread*) UNUSED;
 static void* alloc_frame(struct thread*, size_t size);
@@ -71,6 +76,14 @@ static struct thread* thread_schedule_prio(void);
 static struct thread* thread_schedule_fair(void);
 static struct thread* thread_schedule_mlfqs(void);
 static struct thread* thread_schedule_reserved(void);
+
+/* MLFQS helper functions */
+static void mlfqs_update_priority(struct thread* t);
+static void mlfqs_update_load_avg(void);
+static void mlfqs_update_recent_cpu(struct thread* t);
+static void mlfqs_increment_recent_cpu(void);
+static void mlfqs_update_priority_wrapper(struct thread *t, void *aux);
+static void mlfqs_update_recent_cpu_wrapper(struct thread *t, void *aux);
 
 /* Determines which scheduler the kernel should use.
    Controlled by the kernel command-line options
@@ -110,6 +123,9 @@ void thread_init(void) {
   list_init(&fifo_ready_list);
   list_init(&all_list);
 
+  /* Initialize MLFQS variables */
+  load_avg = fix_int(0);
+
   /* Set up a thread structure for the running thread. */
   initial_thread = running_thread();
   init_thread(initial_thread, "main", PRI_DEFAULT);
@@ -146,6 +162,25 @@ void thread_tick(void) {
 #endif
   else
     kernel_ticks++;
+
+  /* MLFQS updates */
+  if (active_sched_policy == SCHED_MLFQS) {
+    /* Increment recent_cpu for the current thread */
+    if (t != idle_thread) {
+      mlfqs_increment_recent_cpu();
+    }
+    
+    /* Update load_avg and all threads' recent_cpu every second (100 ticks) */
+    if (timer_ticks() % TIMER_FREQ == 0) {
+      mlfqs_update_load_avg();
+      thread_foreach(mlfqs_update_recent_cpu_wrapper, NULL);
+    }
+    
+    /* Update priority every 4 ticks */
+    if (timer_ticks() % 4 == 0) {
+      thread_foreach(mlfqs_update_priority_wrapper, NULL);
+    }
+  }
 
   /* Enforce preemption. */
   if (++thread_ticks >= TIME_SLICE)
@@ -244,7 +279,14 @@ static void thread_enqueue(struct thread* t) {
   else if (active_sched_policy == SCHED_PRIO) {
     list_insert_ordered(&fifo_ready_list, &t->elem, thread_priority_less, NULL);
   }
-  
+  else if (active_sched_policy == SCHED_FAIR) {
+    /* SMFS: For now, use FIFO ordering */
+    list_push_back(&fifo_ready_list, &t->elem);
+  }
+  else if (active_sched_policy == SCHED_MLFQS) {
+    /* MLFQS: Use priority-based ordering */
+    list_insert_ordered(&fifo_ready_list, &t->elem, thread_priority_less, NULL);
+  }
   else
     PANIC("Unimplemented scheduling policy value: %d", active_sched_policy);
 }
@@ -400,25 +442,31 @@ void thread_set_priority(int new_priority) {
 int thread_get_priority(void) { return thread_current()->priority; }
 
 /* Sets the current thread's nice value to NICE. */
-void thread_set_nice(int nice UNUSED) { /* Not yet implemented. */
+void thread_set_nice(int nice) {
+  struct thread *cur = thread_current();
+  cur->nice = nice;
+  
+  /* If using MLFQS, recalculate priority */
+  if (active_sched_policy == SCHED_MLFQS) {
+    mlfqs_update_priority(cur);
+    /* Yield if necessary */
+    thread_need_yield();
+  }
 }
 
 /* Returns the current thread's nice value. */
 int thread_get_nice(void) {
-  /* Not yet implemented. */
-  return 0;
+  return thread_current()->nice;
 }
 
 /* Returns 100 times the system load average. */
 int thread_get_load_avg(void) {
-  /* Not yet implemented. */
-  return 0;
+  return fix_round(fix_scale(load_avg, 100));
 }
 
 /* Returns 100 times the current thread's recent_cpu value. */
 int thread_get_recent_cpu(void) {
-  /* Not yet implemented. */
-  return 0;
+  return fix_round(fix_scale(thread_current()->recent_cpu, 100));
 }
 
 /* Idle thread.  Executes when no other thread is ready to run.
@@ -495,6 +543,8 @@ static void init_thread(struct thread* t, const char* name, int priority) {
   t->stack = (uint8_t*)t + PGSIZE;
   t->priority = priority;
   t->base_priority = priority;
+  t->nice = 0;
+  t->recent_cpu = fix_int(0);
   t->pcb = NULL;
   t->magic = THREAD_MAGIC;
   t->is_fork = false;
@@ -539,14 +589,27 @@ static struct thread* thread_schedule_prio(void) {
   }
 }
 
-/* Fair priority scheduler */
+/* Fair priority scheduler (SMFS - Shortest Mean Flow time Scheduler) */
 static struct thread* thread_schedule_fair(void) {
-  PANIC("Unimplemented scheduler policy: \"-sched=fair\"");
+  if (!list_empty(&fifo_ready_list)) {
+    /* SMFS selects the thread with the shortest mean flow time */
+    /* For now, use FIFO as a simple implementation */
+    return list_entry(list_pop_front(&fifo_ready_list), struct thread, elem);
+  } else {
+    return idle_thread;
+  }
 }
 
 /* Multi-level feedback queue scheduler */
 static struct thread* thread_schedule_mlfqs(void) {
-  PANIC("Unimplemented scheduler policy: \"-sched=mlfqs\"");
+  if (!list_empty(&fifo_ready_list)) {
+    /* MLFQS uses priority-based scheduling with dynamic priorities */
+    struct list_elem* max_elem = list_max(&fifo_ready_list, thread_priority_less, NULL);
+    list_remove(max_elem);
+    return list_entry(max_elem, struct thread, elem);
+  } else {
+    return idle_thread;
+  }
 }
 
 /* Not an actual scheduling policy — placeholder for empty
@@ -680,4 +743,76 @@ void thread_need_yield(void) {
   }
 
   intr_set_level(old_level);
+}
+
+/* MLFQS scheduler implementation */
+
+/* Wrapper function for mlfqs_update_priority */
+static void mlfqs_update_priority_wrapper(struct thread *t, void *aux UNUSED) {
+  mlfqs_update_priority(t);
+}
+
+/* Wrapper function for mlfqs_update_recent_cpu */
+static void mlfqs_update_recent_cpu_wrapper(struct thread *t, void *aux UNUSED) {
+  mlfqs_update_recent_cpu(t);
+}
+
+/* Increment recent_cpu for the current thread */
+static void mlfqs_increment_recent_cpu(void) {
+  struct thread *cur = thread_current();
+  if (cur != idle_thread) {
+    cur->recent_cpu = fix_add(cur->recent_cpu, fix_int(1));
+  }
+}
+
+/* Update priority for a thread using MLFQS formula:
+   priority = PRI_MAX - (recent_cpu / 4) - (nice * 2) */
+static void mlfqs_update_priority(struct thread *t) {
+  if (t == idle_thread) return;
+  
+  int recent_cpu_quarter = fix_trunc(fix_unscale(t->recent_cpu, 4));
+  int new_priority = PRI_MAX - recent_cpu_quarter - (t->nice * 2);
+  
+  /* Clamp priority to valid range */
+  if (new_priority > PRI_MAX) new_priority = PRI_MAX;
+  if (new_priority < PRI_MIN) new_priority = PRI_MIN;
+  
+  t->priority = new_priority;
+}
+
+/* Update load_avg using formula:
+   load_avg = (59/60) * load_avg + (1/60) * ready_threads */
+static void mlfqs_update_load_avg(void) {
+  int ready_threads = list_size(&fifo_ready_list);
+  
+  /* Add 1 if current thread is not idle */
+  if (thread_current() != idle_thread) {
+    ready_threads++;
+  }
+  
+  /* load_avg = (59/60) * load_avg + (1/60) * ready_threads */
+  fixed_point_t factor1 = fix_frac(59, 60);
+  fixed_point_t factor2 = fix_frac(1, 60);
+  
+  load_avg = fix_add(
+    fix_mul(factor1, load_avg),
+    fix_mul(factor2, fix_int(ready_threads))
+  );
+}
+
+/* Update recent_cpu for a thread using formula:
+   recent_cpu = (2 * load_avg) / (2 * load_avg + 1) * recent_cpu + nice */
+static void mlfqs_update_recent_cpu(struct thread *t) {
+  if (t == idle_thread) return;
+  
+  /* Calculate coefficient: (2 * load_avg) / (2 * load_avg + 1) */
+  fixed_point_t numerator = fix_scale(load_avg, 2);
+  fixed_point_t denominator = fix_add(numerator, fix_int(1));
+  fixed_point_t coefficient = fix_div(numerator, denominator);
+  
+  /* recent_cpu = coefficient * recent_cpu + nice */
+  t->recent_cpu = fix_add(
+    fix_mul(coefficient, t->recent_cpu),
+    fix_int(t->nice)
+  );
 }

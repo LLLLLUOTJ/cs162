@@ -4,6 +4,7 @@
 #include <debug.h>
 #include <list.h>
 #include <stdint.h>
+#include "threads/fixed-point.h"
 #include "threads/synch.h"
 #include "threads/fixed-point.h"
 #include "threads/interrupt.h"
@@ -112,6 +113,9 @@ struct thread {
 
   int exit_status; /* Exit status of the thread */
 
+  /* For MLFQS scheduling */
+  int nice;                 /* Nice value */
+  fixed_point_t recent_cpu; /* Recent CPU usage */
 
 #ifdef USERPROG
   /* Owned by process.c. */
