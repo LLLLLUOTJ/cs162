@@ -88,6 +88,19 @@ void userprog_init(void) {
      can come at any time and activate our pagedir */
   t->pcb = calloc(sizeof(struct process), 1);
   success = t->pcb != NULL;
+  
+  if (success) {
+    /* Initialize child_infos list for main thread */
+    list_init(&t->pcb->child_infos);
+    
+    /* Initialize child_lock for main thread */
+    t->pcb->child_lock = malloc(sizeof(struct lock));
+    if (t->pcb->child_lock != NULL) {
+      lock_init(t->pcb->child_lock);
+    } else {
+      success = false;
+    }
+  }
 
   /* Kill the kernel if we did not succeed */
   ASSERT(success);
@@ -194,6 +207,7 @@ static void start_process(void* file_name_) {
       lock_init(new_pcb->child_lock);
     }
     list_init(&new_pcb->children);
+    list_init(&new_pcb->child_infos);
 
     // Continue initializing the PCB as normal
     t->pcb->main_thread = t;
@@ -246,39 +260,67 @@ static void start_process(void* file_name_) {
 
    This function will be implemented in problem 2-2.  For now, it
    does nothing. */
-int process_wait(pid_t child_pid) { // procrss_wait(process_execute(task))
-  // sema_down(&temporary);
-  // direct child
-  // struct list_elem* e;
-  // struct child_process* child;
-
-  struct thread* t = thread_current();
-  struct thread* child = get_thread_by_tid(child_pid);
-  if (child == NULL) {
-    // Invalid child process or not a child of the current thread
-    return -1;
+int process_wait(pid_t child_pid) {
+  struct thread* cur = thread_current();
+  
+  if (cur->pcb == NULL) {
+    return -1; /* No PCB, can't have children */
   }
-
-  sema_down(&child->join_sema);
-  child->is_joined = true;
-
-
-
-  // child = get_child_process(child_pid, t);
-  // if (child == NULL) {
-  //   return -1;
-  // }
-  // wait for child to exit
-  // sema_down(&child->wait_sema);
-  // remove child from list
-  // sema_down(&thread_current()->child_lock);
-  // list_remove(&child->elem);
-  // sema_up(&thread_current()->child_lock);
-  // get status
-  // int status = child->status;
-  // free(child);
-  // sema_up(&temporary);
-  return child->exit_status; // Return the exit status of the child process
+  
+  /* Search for child in our child_infos list */
+  lock_acquire(cur->pcb->child_lock);
+  struct list_elem* e;
+  struct child_info* child_info = NULL;
+  
+  for (e = list_begin(&cur->pcb->child_infos); e != list_end(&cur->pcb->child_infos); e = list_next(e)) {
+    struct child_info* ci = list_entry(e, struct child_info, elem);
+    if (ci->pid == child_pid) {
+      if (ci->waited) {
+        /* Already waited on this child */
+        lock_release(cur->pcb->child_lock);
+        return -1;
+      }
+      child_info = ci;
+      child_info->waited = true;
+      break;
+    }
+  }
+  
+  if (child_info == NULL) {
+    /* Check if the child is still running */
+    struct thread* child = get_thread_by_tid(child_pid);
+    if (child == NULL || child->parent != cur) {
+      /* Not our child or doesn't exist */
+      lock_release(cur->pcb->child_lock);
+      return -1;
+    }
+    
+    /* Child is still running, we need to wait for it */
+    lock_release(cur->pcb->child_lock);
+    sema_down(&child->join_sema);
+    
+    /* Now check again for the exit status */
+    lock_acquire(cur->pcb->child_lock);
+    for (e = list_begin(&cur->pcb->child_infos); e != list_end(&cur->pcb->child_infos); e = list_next(e)) {
+      struct child_info* ci = list_entry(e, struct child_info, elem);
+      if (ci->pid == child_pid) {
+        child_info = ci;
+        child_info->waited = true;
+        break;
+      }
+    }
+  }
+  
+  int exit_status = -1;
+  if (child_info != NULL) {
+    exit_status = child_info->exit_status;
+    /* Remove from list and free */
+    list_remove(&child_info->elem);
+    free(child_info);
+  }
+  
+  lock_release(cur->pcb->child_lock);
+  return exit_status;
 }
 
 /* 
@@ -448,57 +490,27 @@ pid_t process_fork(void) {
 /* Free the current process's resources. */
 void process_exit(int status) {
   struct thread* cur = thread_current();
-  // uint32_t* pd;
 
-  // pid_t pid = cur->tid;
-  // struct thread* t = thread_current()->parent;
-  // struct child_process* child = get_child_process(pid, t);// actually itself
-
-  // check all the children
-  // waiting for all the children to exit
-  if (cur->is_fork) {// wait for forked children to exit
-    // sema_down(&cur->child_lock);
-    // struct list_elem* e;
-    // struct child_process* cur_child;
-    // for (e = list_begin(&cur->children); e != list_end(&cur->children); e = list_next(e)) {
-    //   cur_child = list_entry(e, struct child_process, elem);
-    //   sema_up(&cur->child_lock);
-    //   if (cur_child->is_fork) {
-    //     sema_down(&cur_child->wait_sema);
-    //     sema_down(&cur->child_lock);
-    //     list_remove(&cur_child->elem);
-    //     sema_up(&cur->child_lock);
-    //   }
-    //   sema_down(&cur->child_lock);
-    // }
-    // sema_up(&cur->child_lock);
-    struct list_elem* e;
-    struct thread* child_thread;
-    lock_acquire(cur->child_lock);
-    for (e = list_begin(&cur->children); e != list_end(&cur->children); e = list_next(e)) {
-      child_thread = list_entry(e, struct thread, child_elem);
-      lock_release(cur->child_lock);
-      // Wait for the child thread to exit
-      sema_down(&child_thread->join_sema);
-      // Remove the child thread from the parent's children list
-      lock_acquire(cur->child_lock);
-      list_remove(&child_thread->child_elem);
+  /* Save exit status to parent's child_infos list */
+  if (cur->parent != NULL && cur->parent->pcb != NULL) {
+    struct child_info* child_info = malloc(sizeof(struct child_info));
+    if (child_info != NULL) {
+      child_info->pid = cur->tid;
+      child_info->exit_status = status;
+      child_info->waited = false;
+      
+      lock_acquire(cur->parent->pcb->child_lock);
+      list_push_back(&cur->parent->pcb->child_infos, &child_info->elem);
+      lock_release(cur->parent->pcb->child_lock);
     }
   }
-  
-  // itself
-  // if (child != NULL) {
-  //   // set status to status
-  //   child->status = status;
-  //   sema_up(&child->wait_sema);
-  // }
 
   /* Set the exit status of the current thread */
   cur->exit_status = status;
 
   /* Close all open files. */
   int i = 0;
-  while (cur->pcb->fd_count > 0 && i < 128) {
+  while (cur->pcb && cur->pcb->fd_count > 0 && i < 128) {
     /* Close the file descriptor */
     if (cur->pcb->fd_table[i] != NULL) {
       file_close(cur->pcb->fd_table[i]);
@@ -508,6 +520,7 @@ void process_exit(int status) {
     i++;
   }
 
+  /* Signal any waiting parent */
   sema_up(&cur->join_sema);
 
   /* If this thread does not have a PCB, don't worry */
@@ -516,31 +529,6 @@ void process_exit(int status) {
     NOT_REACHED();
   }
 
-  // /* Destroy the current process's page directory and switch back
-  //    to the kernel-only page directory. */
-  // pd = cur->pcb->pagedir;
-  // if (pd != NULL) {
-  //   /* Correct ordering here is crucial.  We must set
-  //        cur->pcb->pagedir to NULL before switching page directories,
-  //        so that a timer interrupt can't switch back to the
-  //        process page directory.  We must activate the base page
-  //        directory before destroying the process's page
-  //        directory, or our active page directory will be one
-  //        that's been freed (and cleared). */
-  //   cur->pcb->pagedir = NULL;
-  //   pagedir_activate(NULL);
-  //   pagedir_destroy(pd);
-  // }
-
-  /* Free the PCB of this process and kill this thread
-     Avoid race where PCB is freed before t->pcb is set to NULL
-     If this happens, then an unfortuantely timed timer interrupt
-     can try to activate the pagedir, but it is now freed memory */
-  // struct process* pcb_to_free = cur->pcb;
-  // cur->pcb = NULL;
-  // free(pcb_to_free);
-
-  // sema_up(&temporary);
   thread_exit();
 }
 

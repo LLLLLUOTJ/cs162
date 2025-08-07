@@ -5,6 +5,7 @@
 #include "userprog/process.h"
 #include "threads/interrupt.h"
 #include "threads/thread.h"
+#include "threads/vaddr.h"
 
 /* Number of page faults processed. */
 static long long page_fault_cnt;
@@ -135,11 +136,33 @@ static void page_fault(struct intr_frame* f) {
   write = (f->error_code & PF_W) != 0;
   user = (f->error_code & PF_U) != 0;
 
-  /* To implement virtual memory, delete the rest of the function
-     body, and replace it with code that brings in the page to
-     which fault_addr refers. */
-  printf("Page fault at %p: %s error %s page in %s context.\n", fault_addr,
-         not_present ? "not present" : "rights violation", write ? "writing" : "reading",
-         user ? "user" : "kernel");
-  kill(f);
+  /* Check if this is a user-mode page fault */
+  if (!user) {
+    /* Kernel page fault - this is a kernel bug */
+    printf("Page fault at %p: %s error %s page in %s context.\n", fault_addr,
+           not_present ? "not present" : "rights violation", 
+           write ? "writing" : "reading", "kernel");
+    kill(f);
+    return;
+  }
+
+  /* Check for obviously invalid user addresses */
+  if (fault_addr == NULL || fault_addr >= PHYS_BASE) {
+    /* NULL pointer access or attempt to access kernel space */
+    printf("%s: exit(-1)\n", thread_current()->pcb->process_name);
+    process_exit(-1);
+    return;
+  }
+
+  /* TODO: In a full virtual memory implementation, we would check here:
+   * 1. Is this address in a valid virtual memory area?
+   * 2. Is this a legitimate stack growth?
+   * 3. Is this a page that should be loaded from swap/file?
+   * 
+   * For now, any other page fault is treated as invalid access.
+   */
+
+  /* For Project 2, treat any other page fault as invalid access */
+  printf("%s: exit(-1)\n", thread_current()->pcb->process_name);
+  process_exit(-1);
 }

@@ -26,6 +26,9 @@
    that are ready to run but not actually running. */
 static struct list fifo_ready_list;
 
+/* MLFQS ready queues - one for each priority level */
+static struct list mlfqs_ready_queues[PRI_MAX - PRI_MIN + 1];
+
 /* List of all processes.  Processes are added to this list
    when they are first scheduled and removed when they exit. */
 static struct list all_list;
@@ -125,6 +128,11 @@ void thread_init(void) {
 
   /* Initialize MLFQS variables */
   load_avg = fix_int(0);
+  
+  /* Initialize MLFQS ready queues */
+  for (int i = 0; i <= PRI_MAX - PRI_MIN; i++) {
+    list_init(&mlfqs_ready_queues[i]);
+  }
 
   /* Set up a thread structure for the running thread. */
   initial_thread = running_thread();
@@ -284,8 +292,10 @@ static void thread_enqueue(struct thread* t) {
     list_push_back(&fifo_ready_list, &t->elem);
   }
   else if (active_sched_policy == SCHED_MLFQS) {
-    /* MLFQS: Use priority-based ordering */
-    list_insert_ordered(&fifo_ready_list, &t->elem, thread_priority_less, NULL);
+    /* MLFQS: Add to appropriate priority queue */
+    int queue_index = t->priority - PRI_MIN;
+    ASSERT(queue_index >= 0 && queue_index <= PRI_MAX - PRI_MIN);
+    list_push_back(&mlfqs_ready_queues[queue_index], &t->elem);
   }
   else
     PANIC("Unimplemented scheduling policy value: %d", active_sched_policy);
@@ -552,7 +562,8 @@ static void init_thread(struct thread* t, const char* name, int priority) {
   list_init(&t->children);
   list_init(&t->locks_held);
 
-  sema_init(&t->join_sema, 0); 
+  sema_init(&t->join_sema, 0);
+  t->exit_status = 0; /* Initialize exit status */ 
 
   old_level = intr_disable();
   list_push_back(&all_list, &t->allelem);
@@ -602,14 +613,13 @@ static struct thread* thread_schedule_fair(void) {
 
 /* Multi-level feedback queue scheduler */
 static struct thread* thread_schedule_mlfqs(void) {
-  if (!list_empty(&fifo_ready_list)) {
-    /* MLFQS uses priority-based scheduling with dynamic priorities */
-    struct list_elem* max_elem = list_max(&fifo_ready_list, thread_priority_less, NULL);
-    list_remove(max_elem);
-    return list_entry(max_elem, struct thread, elem);
-  } else {
-    return idle_thread;
+  /* Check queues from highest priority to lowest */
+  for (int i = PRI_MAX - PRI_MIN; i >= 0; i--) {
+    if (!list_empty(&mlfqs_ready_queues[i])) {
+      return list_entry(list_pop_front(&mlfqs_ready_queues[i]), struct thread, elem);
+    }
   }
+  return idle_thread;
 }
 
 /* Not an actual scheduling policy — placeholder for empty
@@ -770,6 +780,7 @@ static void mlfqs_increment_recent_cpu(void) {
 static void mlfqs_update_priority(struct thread *t) {
   if (t == idle_thread) return;
   
+  int old_priority = t->priority;
   int recent_cpu_quarter = fix_trunc(fix_unscale(t->recent_cpu, 4));
   int new_priority = PRI_MAX - recent_cpu_quarter - (t->nice * 2);
   
@@ -778,12 +789,36 @@ static void mlfqs_update_priority(struct thread *t) {
   if (new_priority < PRI_MIN) new_priority = PRI_MIN;
   
   t->priority = new_priority;
+  
+  /* If thread is ready and priority changed, move it to new queue */
+  if (t->status == THREAD_READY && old_priority != new_priority && active_sched_policy == SCHED_MLFQS) {
+    /* Remove from old queue */
+    int old_queue_index = old_priority - PRI_MIN;
+    if (old_queue_index >= 0 && old_queue_index <= PRI_MAX - PRI_MIN) {
+      list_remove(&t->elem);
+    }
+    
+    /* Add to new queue */
+    int new_queue_index = new_priority - PRI_MIN;
+    ASSERT(new_queue_index >= 0 && new_queue_index <= PRI_MAX - PRI_MIN);
+    list_push_back(&mlfqs_ready_queues[new_queue_index], &t->elem);
+  }
 }
 
 /* Update load_avg using formula:
    load_avg = (59/60) * load_avg + (1/60) * ready_threads */
 static void mlfqs_update_load_avg(void) {
-  int ready_threads = list_size(&fifo_ready_list);
+  int ready_threads = 0;
+  
+  if (active_sched_policy == SCHED_MLFQS) {
+    /* Count threads in all MLFQS queues */
+    for (int i = 0; i <= PRI_MAX - PRI_MIN; i++) {
+      ready_threads += list_size(&mlfqs_ready_queues[i]);
+    }
+  } else {
+    /* Fallback for other schedulers */
+    ready_threads = list_size(&fifo_ready_list);
+  }
   
   /* Add 1 if current thread is not idle */
   if (thread_current() != idle_thread) {

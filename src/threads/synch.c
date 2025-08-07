@@ -100,31 +100,23 @@ bool sema_try_down(struct semaphore* sema) {
    This function may be called from an interrupt handler. */
 void sema_up(struct semaphore* sema) {
   enum intr_level old_level;
+  struct thread* unblocked_thread = NULL;
 
   ASSERT(sema != NULL);
   old_level = intr_disable();
   if (!list_empty(&sema->waiters)) {
     list_sort(&sema->waiters, thread_priority_less, NULL);  
-    thread_unblock(list_entry(list_pop_back(&sema->waiters), struct thread, elem));
+    unblocked_thread = list_entry(list_pop_back(&sema->waiters), struct thread, elem);
+    thread_unblock(unblocked_thread);
   }
   sema->value++;
-  // old_level = intr_disable();
-  // struct list_elem* e;
-  // struct thread* t;
-  // bool need_yield = false;
-  // if (!list_empty(&sema->waiters)) {
-  //   list_sort(&sema->waiters, thread_priority_less, NULL);
-  //   e = list_pop_back(&sema->waiters);
-  //   t = list_entry(e, struct thread, elem);
-  //   thread_unblock(t);
-  //   if (t->priority > thread_current()->priority) {
-  //     need_yield = true;
-  //   }
-  // }
   intr_set_level(old_level);
-  // if (!intr_context() && thread_get_active_sched_policy() == 1 && need_yield) {
-  //   thread_yield(); // Yield if the unblocked thread has a higher priority
-  // }
+  
+  /* Yield if we unblocked a higher-priority thread */
+  if (unblocked_thread != NULL && !intr_context() && 
+      unblocked_thread->priority > thread_current()->priority) {
+    thread_yield();
+  }
 }
 
 static void sema_test_helper(void* sema_);
@@ -362,6 +354,17 @@ struct semaphore_elem {
   struct semaphore semaphore; /* This semaphore. */
 };
 
+/* Compare priority of threads waiting on condition variables */
+static bool condvar_priority_less(const struct list_elem* a, const struct list_elem* b, void* aux UNUSED) {
+  struct semaphore_elem* sema_a = list_entry(a, struct semaphore_elem, elem);
+  struct semaphore_elem* sema_b = list_entry(b, struct semaphore_elem, elem);
+  
+  struct list_elem* thread_elem_a = list_front(&sema_a->semaphore.waiters);
+  struct list_elem* thread_elem_b = list_front(&sema_b->semaphore.waiters);
+  
+  return thread_priority_less(thread_elem_a, thread_elem_b, NULL);
+};
+
 /* Initializes condition variable COND.  A condition variable
    allows one piece of code to signal a condition and cooperating
    code to receive the signal and act upon it. */
@@ -419,8 +422,12 @@ void cond_signal(struct condition* cond, struct lock* lock UNUSED) {
   ASSERT(!intr_context());
   ASSERT(lock_held_by_current_thread(lock));
 
-  if (!list_empty(&cond->waiters))
-    sema_up(&list_entry(list_pop_front(&cond->waiters), struct semaphore_elem, elem)->semaphore);
+  if (!list_empty(&cond->waiters)) {
+    /* Find the highest priority waiter */
+    struct list_elem* max_elem = list_max(&cond->waiters, condvar_priority_less, NULL);
+    list_remove(max_elem);
+    sema_up(&list_entry(max_elem, struct semaphore_elem, elem)->semaphore);
+  }
 }
 
 /* Wakes up all threads, if any, waiting on COND (protected by

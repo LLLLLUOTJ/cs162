@@ -13,6 +13,14 @@
    the TID of the main thread of the process */
 typedef tid_t pid_t;
 
+/* Child process information for wait() */
+struct child_info {
+  pid_t pid;                  /* Process ID of the child */
+  int exit_status;           /* Exit status of the child */
+  bool waited;               /* Whether this child has been waited on */
+  struct list_elem elem;     /* List element for children list */
+};
+
 /* Thread functions (Project 2: Multithreading) */
 typedef void (*pthread_fun)(void*);
 typedef void (*stub_fun)(pthread_fun, void*);
@@ -30,7 +38,8 @@ struct process {
   struct file* fd_table[128]; /* File descriptor table */
   int fd_count;               /* Number of file descriptors */
   struct list children;       /* List of child threads */
-  struct lock* child_lock; /* Lock for child processes */
+  struct lock* child_lock;    /* Lock for child processes */
+  struct list child_infos;    /* List of child process exit statuses */
 };
 
 void userprog_init(void);
