@@ -40,6 +40,11 @@ struct process {
   struct list children;       /* List of child threads */
   struct lock* child_lock;    /* Lock for child processes */
   struct list child_infos;    /* List of child process exit statuses */
+  
+  /* User space synchronization objects */
+  struct lock user_locks[64]; /* Kernel locks for user space */
+  bool lock_used[64];         /* Track which locks are in use */
+  struct lock lock_table_lock;/* Protect the lock table */
 };
 
 void userprog_init(void);

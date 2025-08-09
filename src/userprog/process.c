@@ -100,6 +100,14 @@ void userprog_init(void) {
     } else {
       success = false;
     }
+    
+    /* Initialize user locks table */
+    if (success) {
+      lock_init(&t->pcb->lock_table_lock);
+      for (int i = 0; i < 64; i++) {
+        t->pcb->lock_used[i] = false;
+      }
+    }
   }
 
   /* Kill the kernel if we did not succeed */
@@ -205,6 +213,12 @@ static void start_process(void* file_name_) {
     if (success) {
       // Initialize the child lock
       lock_init(new_pcb->child_lock);
+      
+      /* Initialize user locks table */
+      lock_init(&new_pcb->lock_table_lock);
+      for (int i = 0; i < 64; i++) {
+        new_pcb->lock_used[i] = false;
+      }
     }
     list_init(&new_pcb->children);
     list_init(&new_pcb->child_infos);
@@ -263,8 +277,8 @@ static void start_process(void* file_name_) {
 int process_wait(pid_t child_pid) {
   struct thread* cur = thread_current();
   
-  if (cur->pcb == NULL) {
-    return -1; /* No PCB, can't have children */
+  if (cur->pcb == NULL || cur->pcb->child_lock == NULL) {
+    return -1; /* No PCB or child_lock, can't have children */
   }
   
   /* Search for child in our child_infos list */
@@ -439,9 +453,13 @@ static void do_fork(void* parent) {
     sema_up(args->sema);
     thread_exit();
   }
-  lock_acquire(parent_thread->child_lock);
-  list_push_back(&parent_thread->children, &t->child_elem);
-  lock_release(parent_thread->child_lock);
+  
+  /* Add child to parent's children list */
+  if (parent_thread->pcb != NULL && parent_thread->pcb->child_lock != NULL) {
+    lock_acquire(parent_thread->pcb->child_lock);
+    list_push_back(&parent_thread->pcb->children, &t->child_elem);
+    lock_release(parent_thread->pcb->child_lock);
+  }
   if_copy->eax = 0; // return 0 to child
   pagedir_activate(new_pcb->pagedir);
   sema_up(args->sema);
@@ -492,7 +510,7 @@ void process_exit(int status) {
   struct thread* cur = thread_current();
 
   /* Save exit status to parent's child_infos list */
-  if (cur->parent != NULL && cur->parent->pcb != NULL) {
+  if (cur->parent != NULL && cur->parent->pcb != NULL && cur->parent->pcb->child_lock != NULL) {
     struct child_info* child_info = malloc(sizeof(struct child_info));
     if (child_info != NULL) {
       child_info->pid = cur->tid;

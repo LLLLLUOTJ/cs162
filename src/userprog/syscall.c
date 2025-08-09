@@ -23,8 +23,46 @@ static void is_valid_pointer(const void* ptr) {
   }
 }
 
+static bool is_pointer_valid(const void* ptr) {
+  return ptr != NULL && is_user_vaddr(ptr) && pagedir_get_page(thread_current()->pcb->pagedir, ptr) != NULL;
+}
+
 static int practice(int i) {
   return i + 1;
+}
+
+/* User lock management functions */
+static int allocate_user_lock(void) {
+  struct thread* cur = thread_current();
+  if (cur->pcb == NULL) return -1;
+  
+  lock_acquire(&cur->pcb->lock_table_lock);
+  for (int i = 0; i < 64; i++) {
+    if (!cur->pcb->lock_used[i]) {
+      cur->pcb->lock_used[i] = true;
+      lock_init(&cur->pcb->user_locks[i]);
+      lock_release(&cur->pcb->lock_table_lock);
+      return i; /* Return lock ID starting from 0 */
+    }
+  }
+  lock_release(&cur->pcb->lock_table_lock);
+  return -1; /* No available locks */
+}
+
+static struct lock* get_user_lock(int lock_id) {
+  struct thread* cur = thread_current();
+  if (cur->pcb == NULL || lock_id < 0 || lock_id >= 64) return NULL;
+  if (!cur->pcb->lock_used[lock_id]) return NULL;
+  return &cur->pcb->user_locks[lock_id];
+}
+
+static void free_user_lock(int lock_id) {
+  struct thread* cur = thread_current();
+  if (cur->pcb == NULL || lock_id < 0 || lock_id >= 64) return;
+  
+  lock_acquire(&cur->pcb->lock_table_lock);
+  cur->pcb->lock_used[lock_id] = false;
+  lock_release(&cur->pcb->lock_table_lock);
 }
 
 static void halt(void) {
@@ -209,11 +247,44 @@ static void syscall_handler(struct intr_frame* f) {
   } else if (args[0] == SYS_PT_JOIN) { // 16
     f->eax = sys_pthread_join((tid_t)args[1]);
   } else if (args[0] == SYS_LOCK_INIT) { // 17
-    lock_init((struct lock*)args[1]);
+    if (!is_pointer_valid((void*)args[1])) {
+      f->eax = false;
+    } else {
+      int lock_id = allocate_user_lock();
+      if (lock_id >= 0) {
+        *(char*)args[1] = (char)lock_id; /* Store lock ID in user space */
+        f->eax = true;
+      } else {
+        f->eax = false;
+      }
+    }
   } else if (args[0] == SYS_LOCK_ACQUIRE) { // 18
-    lock_acquire((struct lock*)args[1]);
+    is_valid_pointer((void*)args[1]);
+    int lock_id = (int)(*(char*)args[1]);
+    struct lock* lock = get_user_lock(lock_id);
+    if (lock == NULL || lock_held_by_current_thread(lock)) {
+      /* Double acquire - this should fail, exit with error */
+      f->eax = false;
+    } else {
+      lock_acquire(lock);
+      f->eax = true; /* Success */
+    }
   } else if (args[0] == SYS_LOCK_RELEASE) { // 19
-    lock_release((struct lock*)args[1]);
+    is_valid_pointer((void*)args[1]);
+    int lock_id = (int)(*(char*)args[1]);
+    struct lock* lock = get_user_lock(lock_id);
+    if (lock != NULL) {
+      /* Check if current thread holds this lock */
+      if (!lock_held_by_current_thread(lock)) {
+        /* Double release or releasing unowned lock - this should fail */
+        f->eax = false;
+      } else {
+        lock_release(lock);
+        f->eax = true; /* Success */
+      }
+    } else {
+      f->eax = false; /* Invalid lock */
+    }
   } else if (args[0] == SYS_SEMA_INIT) { // 20
     sema_init((struct semaphore*)args[1], args[2]);
   } else if (args[0] == SYS_SEMA_DOWN) { // 21
