@@ -9,6 +9,9 @@
 #include "threads/fixed-point.h"
 #include "threads/interrupt.h"
 
+/* Forward declaration for process.h's struct. */
+struct child_info;
+
 /* States in a thread's life cycle. */
 enum thread_status {
   THREAD_RUNNING, /* Running thread. */
@@ -97,19 +100,14 @@ struct thread {
   struct list locks_held; /* List of locks held by this thread. */
 
   struct list_elem allelem;  /* List element for all threads list. */
-  struct list children;      /* List of child processes */
-  struct list_elem child_elem; /* List element for child processes */
-  struct lock* child_lock; /* Lock for child processes */
-  // struct semaphore child_lock; /* Lock for child processes */
+
   /* Shared between thread.c and synch.c. */
   struct list_elem elem; /* List element for sema */
-  struct list_elem lock_elem; /* List element for locks held by this thread */
+  struct list_elem lock_elem; /* List element for lock waiters. */
+
   struct thread* parent;
-  bool is_fork; /* Is this thread a fork? */
 
   struct intr_frame if_saved; /* Information for switching to user mode */
-
-  struct semaphore join_sema; /* Semaphore for joining threads */
 
   int exit_status; /* Exit status of the thread */
 
@@ -120,8 +118,7 @@ struct thread {
 #ifdef USERPROG
   /* Owned by process.c. */
   struct process* pcb; /* Process control block if this thread is a userprog */
-  struct list_elem pthread_elem; /* List element for pthreads */
-  bool is_joined; /* Is this thread joined? */
+  struct child_info *self_child_info; /* Pointer to its own info in parent's list */
   int fd;                    /* File descriptor */
 #endif
 

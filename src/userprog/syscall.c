@@ -65,6 +65,31 @@ static void free_user_lock(int lock_id) {
   lock_release(&cur->pcb->lock_table_lock);
 }
 
+static int allocate_user_sema(void) {
+  struct thread* cur = thread_current();
+  if (cur->pcb == NULL) return -1;
+
+  lock_acquire(&cur->pcb->sema_table_lock);
+  for (int i = 0; i < 64; i++) {
+    if (!cur->pcb->sema_used[i]) {
+      cur->pcb->sema_used[i] = true;
+      lock_release(&cur->pcb->sema_table_lock);
+      return i;
+    }
+  }
+  lock_release(&cur->pcb->sema_table_lock);
+  return -1;
+}
+
+static struct semaphore* get_user_sema(int sema_id) {
+  struct thread* cur = thread_current();
+  if (cur->pcb == NULL || sema_id < 0 || sema_id >= 64)
+    return NULL;
+  if (!cur->pcb->sema_used[sema_id])
+    return NULL;
+  return &cur->pcb->user_semas[sema_id];
+}
+
 static void halt(void) {
   shutdown_power_off();
 }
@@ -286,11 +311,39 @@ static void syscall_handler(struct intr_frame* f) {
       f->eax = false; /* Invalid lock */
     }
   } else if (args[0] == SYS_SEMA_INIT) { // 20
-    sema_init((struct semaphore*)args[1], args[2]);
+    if (!is_pointer_valid((void*)args[1]) || (int)args[2] < 0) {
+      f->eax = false;
+    } else {
+      int sema_id = allocate_user_sema();
+      if (sema_id >= 0) {
+        struct semaphore* sema = &thread_current()->pcb->user_semas[sema_id];
+        sema_init(sema, args[2]);
+        *(char*)args[1] = (char)sema_id;
+        f->eax = true;
+      } else {
+        f->eax = false;
+      }
+    }
   } else if (args[0] == SYS_SEMA_DOWN) { // 21
-    sema_down((struct semaphore*)args[1]);
+    is_valid_pointer((void*)args[1]);
+    int sema_id = (int)(*(unsigned char*)args[1]);
+    struct semaphore* sema = get_user_sema(sema_id);
+    if (sema == NULL) {
+      f->eax = false;
+    } else {
+      sema_down(sema);
+      f->eax = true;
+    }
   } else if (args[0] == SYS_SEMA_UP) { // 22
-    sema_up((struct semaphore*)args[1]);
+    is_valid_pointer((void*)args[1]);
+    int sema_id = (int)(*(unsigned char*)args[1]);
+    struct semaphore* sema = get_user_sema(sema_id);
+    if (sema == NULL) {
+      f->eax = false;
+    } else {
+      sema_up(sema);
+      f->eax = true;
+    }
   } else if (args[0] == SYS_GET_TID) { // 23
     f->eax = thread_current()->tid;
   } else if (args[0] == SYS_MMAP) { // Project 3, not implemented yet

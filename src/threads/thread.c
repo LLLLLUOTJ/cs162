@@ -557,13 +557,8 @@ static void init_thread(struct thread* t, const char* name, int priority) {
   t->recent_cpu = fix_int(0);
   t->pcb = NULL;
   t->magic = THREAD_MAGIC;
-  t->is_fork = false;
-  // t->child_lock = malloc(sizeof(struct lock));
-  list_init(&t->children);
+  t->self_child_info = NULL;
   list_init(&t->locks_held);
-
-  sema_init(&t->join_sema, 0);
-  t->exit_status = 0; /* Initialize exit status */ 
 
   old_level = intr_disable();
   list_push_back(&all_list, &t->allelem);

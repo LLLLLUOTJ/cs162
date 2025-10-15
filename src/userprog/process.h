@@ -2,6 +2,7 @@
 #define USERPROG_PROCESS_H
 
 #include "threads/thread.h"
+#include "threads/synch.h"
 #include <stdint.h>
 
 // At most 8MB can be allocated to the stack
@@ -13,12 +14,18 @@
    the TID of the main thread of the process */
 typedef tid_t pid_t;
 
-/* Child process information for wait() */
+/* Unified child information for wait() and join(). */
 struct child_info {
-  pid_t pid;                  /* Process ID of the child */
-  int exit_status;           /* Exit status of the child */
-  bool waited;               /* Whether this child has been waited on */
-  struct list_elem elem;     /* List element for children list */
+  tid_t tid;                  /* TID of the child (process or thread). */
+  struct list_elem elem;      /* List element for child_infos list. */
+  int exit_status;            /* Exit status of the child. */
+  struct semaphore wait_sema; /* Semaphore for parent to wait on. */
+  struct semaphore join_sema; /* Semaphore for intra-process joiners. */
+  struct lock join_lock;      /* Protects join_waited flag. */
+  bool waited;                /* True if parent has already waited. */
+  bool join_waited;           /* True if a thread has already joined. */
+  bool is_process;            /* True if the child is a process, false for a thread. */
+  bool is_forked_child;       /* True if the child was created by fork. */
 };
 
 /* Thread functions (Project 2: Multithreading) */
@@ -37,14 +44,16 @@ struct process {
   struct thread* main_thread; /* Pointer to main thread */
   struct file* fd_table[128]; /* File descriptor table */
   int fd_count;               /* Number of file descriptors */
-  struct list children;       /* List of child threads */
-  struct lock* child_lock;    /* Lock for child processes */
-  struct list child_infos;    /* List of child process exit statuses */
+  struct list child_infos;    /* List of child_info structs. */
+  struct lock child_lock;     /* Lock for child_infos list. */
   
   /* User space synchronization objects */
   struct lock user_locks[64]; /* Kernel locks for user space */
   bool lock_used[64];         /* Track which locks are in use */
   struct lock lock_table_lock;/* Protect the lock table */
+  struct semaphore user_semas[64]; /* Kernel semaphores for user space */
+  bool sema_used[64];              /* Track which semaphores are in use */
+  struct lock sema_table_lock;     /* Protect the semaphore table */
 };
 
 void userprog_init(void);
