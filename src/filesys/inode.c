@@ -112,11 +112,11 @@ struct inode* inode_open(block_sector_t sector) {
   struct list_elem* e;
   struct inode* inode;
 
-  /* Check whether this inode is already open. */
   rw_lock_acquire(&open_inodes_lock, RW_WRITER);
+
+  /* Check whether this inode is already open. */
   for (e = list_begin(&open_inodes); e != list_end(&open_inodes); e = list_next(e)) {
     inode = list_entry(e, struct inode, elem);
-    // printf("inode_open: inode->sector=%d, sector=%d\n", inode->sector, sector);
     if (inode->sector == sector) {
       inode_reopen(inode);
       rw_lock_release(&open_inodes_lock, RW_WRITER);
@@ -126,21 +126,25 @@ struct inode* inode_open(block_sector_t sector) {
 
   /* Allocate memory. */
   inode = malloc(sizeof *inode);
-  if (inode == NULL)
+  if (inode == NULL) {
+    rw_lock_release(&open_inodes_lock, RW_WRITER);
     return NULL;
+  }
 
   /* Initialize. */
   list_push_front(&open_inodes, &inode->elem);
-  rw_lock_release(&open_inodes_lock, RW_WRITER);
   inode->sector = sector;
   inode->open_cnt = 1;
   inode->deny_write_cnt = 0;
   inode->removed = false;
-  // printf("list_push_front: inode->sector=%d, sector=%d\n", list_entry(list_begin(&open_inodes), struct inode, elem)->sector, sector);
   rw_lock_init(&inode->lock);
+  
+  rw_lock_release(&open_inodes_lock, RW_WRITER);
+
   rw_lock_acquire(&disk_lock, RW_READER);
   block_read(fs_device, inode->sector, &inode->data);
   rw_lock_release(&disk_lock, RW_READER);
+  
   return inode;
 }
 
@@ -167,8 +171,10 @@ void inode_close(struct inode* inode) {
   rw_lock_acquire(&inode->lock, RW_WRITER);
   /* Release resources if this was the last opener. */
   if (--inode->open_cnt <= 0) {
-    /* Remove from inode list and release lock. */
+    /* Remove from inode list. */
+    rw_lock_acquire(&open_inodes_lock, RW_WRITER);
     list_remove(&inode->elem);
+    rw_lock_release(&open_inodes_lock, RW_WRITER);
 
     /* Deallocate blocks if removed. */
     if (inode->removed) {

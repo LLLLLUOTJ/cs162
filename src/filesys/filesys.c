@@ -62,14 +62,14 @@ bool filesys_create(const char* name, off_t initial_size) {
    or if an internal memory allocation fails. */
 struct file* filesys_open(const char* name, bool executable) {
   // printf("filesys_open: name=%s, exec=%d\n", name, executable);
-  rw_lock_acquire(&filesys_lock, RW_READER);
+  rw_lock_acquire(&filesys_lock, RW_WRITER);
   struct dir* dir = dir_open_root();
   struct inode* inode = NULL;
 
   if (dir != NULL)
     dir_lookup(dir, name, &inode);
   dir_close(dir);
-  rw_lock_release(&filesys_lock, RW_READER);
+  rw_lock_release(&filesys_lock, RW_WRITER);
   if (inode == NULL)
     return NULL;
 
