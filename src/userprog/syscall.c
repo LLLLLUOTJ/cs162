@@ -95,8 +95,10 @@ static void halt(void) {
 }
 
 static void exit(int status) {
-  printf("%s: exit(%d)\n", thread_current()->pcb->process_name, status);
+  // printf("%s: exit(%d)\n", thread_current()->pcb->process_name, status);
+  thread_current()->exit_status = status;
   process_exit(status);
+  // pthread_exit();
 }
 
 static pid_t exec(const char* cmd_line) {

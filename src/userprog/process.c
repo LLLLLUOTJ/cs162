@@ -38,14 +38,6 @@ struct fork_args {
   struct child_info* child_info;
 };
 
-// struct child_process {
-//   struct list_elem elem;
-//   pid_t pid;
-//   int status;
-//   struct semaphore wait_sema;
-//   bool is_fork;
-// };
-
 struct pthread_args {
   unsigned magic;
   pthread_fun fun;
@@ -80,6 +72,8 @@ void userprog_init(void) {
     /* Initialize child_infos list and lock for main thread */
     list_init(&t->pcb->child_infos);
     lock_init(&t->pcb->child_lock);
+    /* No executable open for the initial main thread */
+    t->pcb->exe_file = NULL;
     
     /* Initialize user locks table */
     lock_init(&t->pcb->lock_table_lock);
@@ -237,6 +231,7 @@ static void start_process(void* file_name_) {
     // Continue initializing the PCB as normal
     t->pcb->main_thread = t;
     strlcpy(t->pcb->process_name, t->name, sizeof t->name);
+    t->pcb->exe_file = NULL;
   }
 
   /* Initialize interrupt frame and load executable. */
@@ -555,6 +550,7 @@ pid_t process_fork(void) {
 
 /* Free the current process's resources. */
 void process_exit(int status) {
+  printf("%s: exit(%d)\n", thread_current()->pcb->process_name, status);
   struct thread* cur = thread_current();
   cur->exit_status = status; // Store status for parent
 
@@ -594,6 +590,12 @@ void process_exit(int status) {
         file_close(cur->pcb->fd_table[i]);
         cur->pcb->fd_table[i] = NULL;
       }
+    }
+
+    /* Close the executable file held open to deny writes during execution. */
+    if (cur->pcb->exe_file != NULL) {
+      file_close(cur->pcb->exe_file);
+      cur->pcb->exe_file = NULL;
     }
 
     /* Reset user synchronization metadata. */
@@ -708,11 +710,20 @@ bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_a
     goto done;
   process_activate();
 
-  /* Open executable file. */
+  /* Open executable file. filesys_open with executable=true will call file_deny_write(). */
   file = filesys_open(file_name, true);
   if (file == NULL) {
     printf("load: %s: open failed\n", file_name);
     goto done;
+  }
+  /* Keep executable open in PCB so that writes remain denied for the lifetime of process. */
+  if (t->pcb != NULL) {
+    /* Close any previously held exe_file just in case (shouldn't normally happen). */
+    if (t->pcb->exe_file != NULL) {
+      file_close(t->pcb->exe_file);
+    }
+    t->pcb->exe_file = file;
+    /* Do not call file_close(file) on success path; it will be closed in process_exit(). */
   }
   
 
@@ -785,7 +796,12 @@ bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_a
 
 done:
   /* We arrive here whether the load is successful or not. */
-  file_close(file);
+  if (!success) {
+    /* On failure, close the file we opened (if any). */
+    file_close(file);
+    if (t->pcb != NULL)
+      t->pcb->exe_file = NULL;
+  }
   return success;
 }
 
@@ -925,39 +941,52 @@ static bool setup_stack(void** esp, struct thread_args* args) {
   char* argv_addr[args->argc];
   int i;
 
-  /* 1. Push argument strings onto the stack, from last to first. */
+  /* Store the argv strings to the stack */
   for (i = args->argc - 1; i >= 0; i--) {
     int len = strlen(args->argv[i]) + 1;
+    // align
+    if ((int)((uintptr_t)*esp & 0xf) - len < 0) {
+      *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
+    }
     *esp -= len;
-    memcpy(*esp, args->argv[i], len);
-    argv_addr[i] = *esp; // Store the stack address of each string.
+    argv_addr[i] = *esp;
+    memcpy(*esp, args->argv[i], strlen(args->argv[i]) + 1);
   }
 
-  /* 2. Word-align the stack pointer before pushing pointers. */
-  *esp = (void*)((uintptr_t)(*esp) & ~0x3);
+  if ((int)((uintptr_t)*esp & 0xf) - sizeof(char*) < 0) {
+    *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
+  }
 
-  /* 3. Push the null pointer sentinel for argv (argv[argc]). */
-  *esp -= sizeof(char*);
-  *(char**)*esp = NULL;
+  /* Store the argv addresses to the stack */
+  *esp -= sizeof(char*); // 4 bit
+  *(char**)*esp = NULL; // argv[argc] = NULL
 
-  /* 4. Push the addresses of the argument strings (argv[argc-1] to argv[0]). */
+  /* Word align the stack pointer */
+  *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
+
+  *esp -= sizeof(char*) * (4 - (args->argc + 2) % 4); // 4 bit, align for below
+
   for (i = args->argc - 1; i >= 0; i--) {
-    *esp -= sizeof(char*);
+    *esp -= sizeof(char*); // 4 bit
     *(char**)*esp = argv_addr[i];
   }
 
-  /* 5. Push argv (the pointer to argv[0] on the stack). */
-  char** argv_start = (char**)*esp;
-  *esp -= sizeof(char**);
-  *(char***)*esp = argv_start;
+  // *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
 
-  /* 6. Push argc. */
-  *esp -= sizeof(int);
+  /* Store argv */
+  char** argv = *esp;
+  *esp -= sizeof(char**); // 4 bit
+  *(char***)*esp = argv;
+
+  /* Store argc */
+  *esp -= sizeof(int); // 4 bit
   *(int*)*esp = args->argc;
 
-  /* 7. Push a fake return address. */
-  *esp -= sizeof(void*);
+  /* Store return address */
+  *esp -= sizeof(void*); // 4 bit
   *(void**)*esp = NULL;
+  
+  // *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
 
   return true;
 }
@@ -1176,7 +1205,7 @@ tid_t pthread_join(tid_t tid) {
   struct child_info* child_info = NULL;
   bool joining_main = (cur->pcb->main_thread != NULL && tid == cur->pcb->main_thread->tid);
 
-  if (target != NULL) {
+  if (target != NULL && target->pcb != NULL) {
     if (target->pcb != cur->pcb) {
       return TID_ERROR;
     }
@@ -1217,6 +1246,9 @@ tid_t pthread_join(tid_t tid) {
 
   sema_down(&child_info->join_sema);
 
+  list_remove(&child_info->elem);
+  free(child_info);
+
   return tid;
 }
 
@@ -1245,7 +1277,7 @@ void pthread_exit(void) {
     sema_up(&ci->wait_sema);
     sema_up(&ci->join_sema);
   }
-
+  // printf("%s: exit(%d)\n", thread_current()->pcb->process_name, t->exit_status);
   thread_exit();
 }
 
@@ -1266,6 +1298,7 @@ void pthread_exit_main(void) {
     struct child_info* self_info = cur->self_child_info;
     self_info->exit_status = cur->exit_status;
     sema_up(&self_info->join_sema);
+    sema_up(&self_info->wait_sema); 
   }
 
   while (true) {
@@ -1302,6 +1335,6 @@ void pthread_exit_main(void) {
 
     sema_down(&target_info->join_sema);
   }
-
+  printf("%s: exit(%d)\n", thread_current()->pcb->process_name, cur->exit_status);
   process_exit(cur->exit_status);
 }

@@ -44,6 +44,7 @@ struct process {
   struct thread* main_thread; /* Pointer to main thread */
   struct file* fd_table[128]; /* File descriptor table */
   int fd_count;               /* Number of file descriptors */
+  struct file* exe_file;      /* Executable file kept open to deny writes */
   struct list child_infos;    /* List of child_info structs. */
   struct lock child_lock;     /* Lock for child_infos list. */
   

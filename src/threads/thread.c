@@ -357,6 +357,7 @@ tid_t thread_tid(void) { return thread_current()->tid; }
 /* Deschedules the current thread and destroys it.  Never
    returns to the caller. */
 void thread_exit(void) {
+
   ASSERT(!intr_context());
 
   /* Remove thread from all threads list, set our status to dying,
@@ -424,29 +425,6 @@ void thread_set_priority(int new_priority) {
   // }
   thread_need_yield();
 }
-
-// int thread_get_lower_priority(struct thread* t) {
-//   /* Returns the lowest priority of the current thread except itself.
-//      This is used to determine if the thread needs to yield. */
-//   struct list_elem* e;
-//   int lower_priority = -1; // Start with the maximum priority
-//   if (list_empty(&t->locks_held)) {
-//     return t->priority; // No locks held, return current priority
-//   }
-//   list_sort(&t->locks_held, thread_priority_less, NULL);
-//   for (e = list_begin(&t->locks_held); e != list_end(&t->locks_held); e = list_next(e)) {
-//     struct lock* lock = list_entry(e, struct lock, elem);
-//     if (list_empty(&lock->waiters)) {
-//       continue; // No waiters, skip this lock
-//     }
-//     list_sort(&lock->waiters, thread_priority_less, NULL);
-//     struct thread* lock_waiter = list_entry(list_back(&lock->waiters), struct thread, elem);
-//     if (lock_waiter->priority > lower_priority) {
-//       lower_priority = lock_waiter->priority; // Update the lowest priority found
-//     }
-//   }
-//   return lower_priority;
-// }
 
 /* Returns the current thread's priority. */
 int thread_get_priority(void) { return thread_current()->priority; }
