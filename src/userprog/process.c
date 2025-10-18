@@ -391,7 +391,8 @@ static void do_iret(void* if_) {
 static void do_fork(void* f_args) {
   struct fork_args* args = (struct fork_args*)f_args;
   struct thread* parent_thread = args->parent;
-  struct intr_frame* if_copy = args->if_copy;
+  struct intr_frame if_local;
+  memcpy(&if_local, args->if_copy, sizeof if_local);
   struct child_info* child_info = args->child_info;
   bool success;
   struct thread* t = thread_current();
@@ -468,6 +469,7 @@ static void do_fork(void* f_args) {
   }
 
   if (!success) {
+    printf("Fork failed in do_fork with parent PID: %d\n", parent_thread->tid);
     if (new_pcb != NULL) {
       if (new_pcb->pagedir != NULL) {
         pagedir_destroy(new_pcb->pagedir);
@@ -480,10 +482,10 @@ static void do_fork(void* f_args) {
     thread_exit();
   }
   
-  if_copy->eax = 0; // return 0 to child
+  if_local.eax = 0; // return 0 to child
   pagedir_activate(new_pcb->pagedir);
   sema_up(args->sema);
-  do_iret(if_copy);
+  do_iret(&if_local);
   NOT_REACHED();
 }
 
@@ -583,9 +585,12 @@ void process_exit(int status) {
     sema_up(&ci->wait_sema);
   }
 
+  uint32_t* pd = NULL;
+
   /* As this process is exiting, it must clean up all child_info structures. */
   if (cur->pcb != NULL) {
     struct list* child_list = &cur->pcb->child_infos;
+    cur->pcb->is_cleaned_up = true;
     while (!list_empty(child_list)) {
       struct list_elem* e = list_pop_front(child_list);
       struct child_info* ci = list_entry(e, struct child_info, elem);
@@ -611,9 +616,15 @@ void process_exit(int status) {
       cur->pcb->lock_used[i] = false;
       cur->pcb->sema_used[i] = false;
     }
+
+    pd = cur->pcb->pagedir;
+    cur->pcb->pagedir = NULL;
   }
   
-  // printf("%s: exit(%d)\n", cur->name, status);
+  if (pd != NULL) {
+    pagedir_activate(NULL);
+    pagedir_destroy(pd);
+  }
 
   thread_exit();
 }
