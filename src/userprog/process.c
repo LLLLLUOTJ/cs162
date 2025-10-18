@@ -213,6 +213,7 @@ static void start_process(void* file_name_) {
     if (success) {
       // Initialize the child lock and list
       lock_init(&new_pcb->child_lock);
+      lock_init(&new_pcb->fd_lock);
       list_init(&new_pcb->child_infos);
       
       /* Initialize user locks table */
@@ -232,6 +233,7 @@ static void start_process(void* file_name_) {
     t->pcb->main_thread = t;
     strlcpy(t->pcb->process_name, t->name, sizeof t->name);
     t->pcb->exe_file = NULL;
+    t->pcb->is_cleaned_up = false;
   }
 
   /* Initialize interrupt frame and load executable. */
@@ -418,7 +420,7 @@ static void do_fork(void* f_args) {
         if (i < 2) { // For stdin and stdout, just copy the pointer
           new_pcb->fd_table[i] = parent_thread->pcb->fd_table[i];
         } else { // For other files, reopen to share the underlying file object
-          new_pcb->fd_table[i] = file_reopen(parent_thread->pcb->fd_table[i]);
+          new_pcb->fd_table[i] = duplicate_file(parent_thread->pcb->fd_table[i]);
           if (new_pcb->fd_table[i] == NULL) {
             // Clean up previously reopened files
             for (int j = 2; j < i; j++) {
@@ -442,9 +444,15 @@ static void do_fork(void* f_args) {
         thread_exit();
     }
 
+    if (success) {
+      new_pcb->exe_file = file_reopen(parent_thread->pcb->exe_file);
+      new_pcb->is_cleaned_up = false;
+    }
+
     /* Initialize child_infos list and lock */
     list_init(&new_pcb->child_infos);
     lock_init(&new_pcb->child_lock);
+    lock_init(&new_pcb->fd_lock);
     
     /* Initialize user locks table */
     lock_init(&new_pcb->lock_table_lock);
@@ -550,7 +558,7 @@ pid_t process_fork(void) {
 
 /* Free the current process's resources. */
 void process_exit(int status) {
-  printf("%s: exit(%d)\n", thread_current()->pcb->process_name, status);
+  // printf("%s: exit(%d)\n", thread_current()->pcb->process_name, status);
   struct thread* cur = thread_current();
   cur->exit_status = status; // Store status for parent
 
@@ -1268,6 +1276,10 @@ void pthread_exit(void) {
   if (t->pcb != NULL && t->pcb->main_thread == t) {
     pthread_exit_main();
     NOT_REACHED();
+  }
+
+  if (t->pcb == NULL || t->pcb->is_cleaned_up) {
+    thread_exit();
   }
 
   /* Use the self_child_info pointer to notify the parent. */

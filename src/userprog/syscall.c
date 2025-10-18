@@ -95,7 +95,7 @@ static void halt(void) {
 }
 
 static void exit(int status) {
-  // printf("%s: exit(%d)\n", thread_current()->pcb->process_name, status);
+  printf("%s: exit(%d)\n", thread_current()->pcb->process_name, status);
   thread_current()->exit_status = status;
   process_exit(status);
   // pthread_exit();
@@ -179,15 +179,18 @@ static int tell(int fd) {
 }
 
 static void close(int fd) {
-  file_close(get_file(fd));
   if (fd < 2 || fd >= 128) {
     return;
   }
-  thread_current()->pcb->fd_table[fd] = NULL;
-  thread_current()->pcb->fd_count--;
-  if (thread_current()->pcb->fd_count < 0) {
-    thread_current()->pcb->fd_count = 0;
+  struct process* pcb = thread_current()->pcb;
+  lock_acquire(&pcb->fd_lock);
+  struct file* f = pcb->fd_table[fd];
+  if (f) {
+    file_close(f);
+    pcb->fd_table[fd] = NULL;
+    pcb->fd_count--;
   }
+  lock_release(&pcb->fd_lock);
 }
 
 static tid_t sys_pthread_create(stub_fun sfun, pthread_fun tfun, const void* arg) {

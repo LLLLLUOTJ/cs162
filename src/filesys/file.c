@@ -8,6 +8,7 @@ struct file {
   struct inode* inode; /* File's inode. */
   off_t pos;           /* Current position. */
   bool deny_write;     /* Has file_deny_write() been called? */
+  int ref_count;      /* Reference count for shared file instances */
 };
 
 
@@ -20,6 +21,7 @@ struct file* file_open(struct inode* inode, bool executable) {
     file->inode = inode;
     file->pos = 0;
     file->deny_write = false;
+    file->ref_count = 1; // Initialize reference count
     if (executable || inode_is_deny(inode)) {
       file_deny_write(file);
     }
@@ -37,9 +39,25 @@ struct file* file_reopen(struct file* file) {
   return file_open(inode_reopen(file->inode), file->deny_write);
 }
 
+
+/* Duplicates FILE, increasing its reference count.
+   Returns the same file pointer. */
+struct file* duplicate_file(struct file* file) {
+  if (file == NULL) {
+    return NULL;
+  }
+  inode_reopen(file->inode);
+  file->ref_count++;
+  return file;
+}
+
 /* Closes FILE. */
 void file_close(struct file* file) {
   if (file != NULL) {
+    if (file->ref_count > 1) {
+      file->ref_count--;
+      return;
+    }
     file_allow_write(file);
     inode_close(file->inode);
     free(file);

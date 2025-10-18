@@ -112,40 +112,56 @@ struct inode* inode_open(block_sector_t sector) {
   struct list_elem* e;
   struct inode* inode;
 
-  rw_lock_acquire(&open_inodes_lock, RW_WRITER);
-
   /* Check whether this inode is already open. */
+  rw_lock_acquire(&open_inodes_lock, RW_READER);
   for (e = list_begin(&open_inodes); e != list_end(&open_inodes); e = list_next(e)) {
     inode = list_entry(e, struct inode, elem);
     if (inode->sector == sector) {
+      rw_lock_release(&open_inodes_lock, RW_READER);
       inode_reopen(inode);
-      rw_lock_release(&open_inodes_lock, RW_WRITER);
       return inode;
     }
   }
+  rw_lock_release(&open_inodes_lock, RW_READER);
 
-  /* Allocate memory. */
+  /* If not in open_inodes, allocate memory and read from disk. */
   inode = malloc(sizeof *inode);
   if (inode == NULL) {
-    rw_lock_release(&open_inodes_lock, RW_WRITER);
     return NULL;
   }
 
-  /* Initialize. */
-  list_push_front(&open_inodes, &inode->elem);
+  /* Initialize before adding to the list to avoid race conditions. */
   inode->sector = sector;
   inode->open_cnt = 1;
   inode->deny_write_cnt = 0;
   inode->removed = false;
   rw_lock_init(&inode->lock);
-  
-  rw_lock_release(&open_inodes_lock, RW_WRITER);
-
-  rw_lock_acquire(&disk_lock, RW_READER);
   block_read(fs_device, inode->sector, &inode->data);
-  rw_lock_release(&disk_lock, RW_READER);
-  
-  return inode;
+
+  /* Now, acquire writer lock to add the fully initialized inode to the list. */
+  rw_lock_acquire(&open_inodes_lock, RW_WRITER);
+  /* Re-check if another thread opened it in the meantime. */
+  struct inode* existing_inode = NULL;
+  for (e = list_begin(&open_inodes); e != list_end(&open_inodes); e = list_next(e)) {
+      struct inode* i = list_entry(e, struct inode, elem);
+      if (i->sector == sector) {
+          existing_inode = i;
+          break;
+      }
+  }
+
+  if (existing_inode) {
+      /* Another thread opened it. Use the existing one. */
+      rw_lock_release(&open_inodes_lock, RW_WRITER);
+      free(inode); // Free the one we allocated.
+      inode_reopen(existing_inode);
+      return existing_inode;
+  } else {
+      /* Add the new, fully initialized inode to the list. */
+      list_push_front(&open_inodes, &inode->elem);
+      rw_lock_release(&open_inodes_lock, RW_WRITER);
+      return inode;
+  }
 }
 
 /* Reopens and returns INODE. */

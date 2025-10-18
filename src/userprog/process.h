@@ -9,6 +9,7 @@
 // These defines will be used in Project 2: Multithreading
 #define MAX_STACK_PAGES (1 << 11)
 #define MAX_THREADS 127
+#define PROCESS_MAGIC 0xdeadbeef
 
 /* PIDs and TIDs are the same type. PID should be
    the TID of the main thread of the process */
@@ -44,9 +45,11 @@ struct process {
   struct thread* main_thread; /* Pointer to main thread */
   struct file* fd_table[128]; /* File descriptor table */
   int fd_count;               /* Number of file descriptors */
+  struct lock fd_lock;        /* Lock for file descriptor table. */
   struct file* exe_file;      /* Executable file kept open to deny writes */
   struct list child_infos;    /* List of child_info structs. */
   struct lock child_lock;     /* Lock for child_infos list. */
+  bool is_cleaned_up;  /* True if process resources have been cleaned up */
   
   /* User space synchronization objects */
   struct lock user_locks[64]; /* Kernel locks for user space */
@@ -55,6 +58,7 @@ struct process {
   struct semaphore user_semas[64]; /* Kernel semaphores for user space */
   bool sema_used[64];              /* Track which semaphores are in use */
   struct lock sema_table_lock;     /* Protect the semaphore table */
+  unsigned magic;             /* Magic number for detecting corruption. */
 };
 
 void userprog_init(void);
