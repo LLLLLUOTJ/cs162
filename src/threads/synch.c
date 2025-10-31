@@ -1,4 +1,4 @@
-/* This file is desysived from source code for the Nachos
+/* This file is derived from source code for the Nachos
    instructional operating system.  The Nachos copyright notice
    is reproduced in full below. */
 
@@ -257,7 +257,6 @@ void lock_release(struct lock* lock) {
   ASSERT(lock != NULL);
   ASSERT(lock_held_by_current_thread(lock));
   struct thread* cur = thread_current();
-
   int old_priority = lock->holder->base_priority; // save old priority
   list_remove(&lock->elem);
   if (!list_empty(&lock->waiters)) {

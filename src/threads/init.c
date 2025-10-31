@@ -40,6 +40,11 @@
 #include "filesys/filesys.h"
 #include "filesys/fsutil.h"
 #endif
+#ifdef VM
+#include "vm/frame.h"
+#include "vm/page.h"
+#include "vm/swap.h"
+#endif
 
 /* Page directory with kernel mappings only. */
 uint32_t* init_page_dir;
@@ -97,6 +102,12 @@ int main(void) {
   palloc_init(user_page_limit);
   malloc_init();
   paging_init();
+
+#ifdef VM
+  /* Initialize frame table, supplemental page table, and swap space. */
+  frame_table_init();
+  swap_init();
+#endif
 
   /* Segmentation. */
 #ifdef USERPROG

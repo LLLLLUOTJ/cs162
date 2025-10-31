@@ -20,8 +20,14 @@
 #include "threads/thread.h"
 #include "threads/vaddr.h"
 
+#ifdef VM
+#include "vm/page.h"
+#include "vm/frame.h"
+#include "vm/swap.h"
+#endif
 
 #define MAGIC 0x464c457f
+#define MAX_PROCESS_SIZE 64
 // static struct semaphore temporary;
 static thread_func start_process NO_RETURN;
 static thread_func start_pthread NO_RETURN;
@@ -29,6 +35,7 @@ struct thread_args {
   unsigned magic;
   char* argv[128];
   int argc;
+  struct child_info* child_info;
 };
 
 struct fork_args {
@@ -44,13 +51,21 @@ struct pthread_args {
   stub_fun stub;
   void* arg;
   struct process* pcb; // PCB of the thread
+  struct child_info* child_info;
 };
 
 static bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_args* args);
 static bool setup_thread(void (**eip)(void), void** esp, struct pthread_args* args);
 static void do_iret(void* if_);
-static void* allocate_stack_page(void);
+static bool install_page(void* upage, void* kpage, bool writable);
+static bool pcb_cleanup(struct process* pcb);
+static void thread_cleanup_stack(struct thread* t);
 
+#ifdef VM
+static struct supplemental_page_entry* allocate_stack_page(void);
+#else
+static void* allocate_stack_page(void);
+#endif
 
 /* Initializes user programs in the system by ensuring the main
    thread has a minimal PCB so that it can execute and wait for
@@ -120,6 +135,7 @@ pid_t process_execute(const char* file_name) {
   child_info->join_waited = false;
   sema_init(&child_info->wait_sema, 0);
   sema_init(&child_info->join_sema, 0);
+  sema_init(&child_info->load_sema, 0);
   lock_init(&child_info->join_lock);
 
   struct thread_args* args = malloc(sizeof(struct thread_args));
@@ -130,6 +146,7 @@ pid_t process_execute(const char* file_name) {
   }
   args->magic = MAGIC;
   args->argc = 0;
+  args->child_info = child_info;
   char* token;
   char* save_ptr;
 
@@ -164,6 +181,15 @@ pid_t process_execute(const char* file_name) {
     return TID_ERROR;
   }
 
+  /* Wait for the child process to load. */
+  sema_down(&child_info->load_sema);
+
+  if (!child_info->load_success) {
+    // The child failed to load, so we should clean up.
+    // The child_info will be cleaned up by the parent in process_wait or process_exit.
+    return TID_ERROR;
+  }
+
   /* Set child's TID and link it to its info block. */
   child_info->tid = tid;
   struct thread* child_thread = get_thread_by_tid(tid);
@@ -175,10 +201,6 @@ pid_t process_execute(const char* file_name) {
   lock_acquire(&cur->pcb->child_lock);
   list_push_back(&cur->pcb->child_infos, &child_info->elem);
   lock_release(&cur->pcb->child_lock);
-
-  // The original implementation might have a semaphore to wait for load,
-  // which we are omitting for now as per the reset.
-  // sema_down(&load_sema); 
 
   palloc_free_page(fn_copy);
   return tid;
@@ -233,7 +255,15 @@ static void start_process(void* file_name_) {
     t->pcb->main_thread = t;
     strlcpy(t->pcb->process_name, t->name, sizeof t->name);
     t->pcb->exe_file = NULL;
-    t->pcb->is_cleaned_up = false;
+    t->pcb->ref_count = 1;
+
+    #ifdef VM
+      /* Initialize supplemental page table */
+      if (success) {
+        spt_init(&new_pcb->spt);
+      }
+    #endif
+
   }
 
   /* Initialize interrupt frame and load executable. */
@@ -250,6 +280,9 @@ static void start_process(void* file_name_) {
     // Avoid race where PCB is freed before t->pcb is set to NULL
     // If this happens, then an unfortuantely timed timer interrupt
     // can try to activate the pagedir, but it is now freed memory
+    #ifdef VM
+    spt_destroy(&t->pcb->spt);
+    #endif
     struct process* pcb_to_free = t->pcb;
     t->pcb = NULL;
     free(pcb_to_free);
@@ -257,8 +290,9 @@ static void start_process(void* file_name_) {
 
   /* Clean up. Exit on failure or jump to userspace */
   // palloc_free_page(file_name);
+  args->child_info->load_success = success;
+  sema_up(&args->child_info->load_sema);
   if (!success) {
-    // sema_up(&temporary);
     thread_exit();
   }
 
@@ -268,7 +302,6 @@ static void start_process(void* file_name_) {
      arguments on the stack in the form of a `struct intr_frame',
      we just point the stack pointer (%esp) to our stack frame
      and jump to it. */
-  // asm volatile("movl %0, %%esp; jmp intr_exit" : : "g"(&if_) : "memory");
   do_iret(&if_);
   NOT_REACHED();
 }
@@ -322,10 +355,6 @@ int process_wait(pid_t child_pid) {
 
   lock_acquire(&cur->pcb->child_lock);
   int exit_status = child_info->exit_status;
-
-  /* Remove from list and free. */
-  // list_remove(&child_info->elem);
-  // free(child_info);
 
   lock_release(&cur->pcb->child_lock);
 
@@ -404,10 +433,17 @@ static void do_fork(void* f_args) {
   success = new_pcb != NULL;
   if (success) {
     new_pcb->pagedir = pagedir_create();
+    #ifdef VM
+    spt_init(&new_pcb->spt);
+    #endif
     if (new_pcb->pagedir == NULL) {
         success = false;
     } else {
-        success = copy_page_table(parent_thread->pcb->pagedir, new_pcb->pagedir);
+      #ifdef VM
+      success = spt_clone(&parent_thread->pcb->spt, &new_pcb->spt, new_pcb);
+      #else
+      success = copy_page_table(parent_thread->pcb->pagedir, new_pcb->pagedir);
+      #endif
     }
     t->pcb = new_pcb;
     t->pcb->main_thread = t;
@@ -438,16 +474,20 @@ static void do_fork(void* f_args) {
     if (!success) {
         // if file_reopen failed, we need to free the pcb and pagedir
         pagedir_destroy(new_pcb->pagedir);
+        #ifdef VM
+        spt_destroy(&new_pcb->spt);
+        #endif
         free(new_pcb);
         t->pcb = NULL;
         child_info->tid = TID_ERROR;
+        child_info->upage = NULL;
         sema_up(args->sema);
         thread_exit();
     }
 
     if (success) {
       new_pcb->exe_file = file_reopen(parent_thread->pcb->exe_file);
-      new_pcb->is_cleaned_up = false;
+      new_pcb->ref_count = 1;
     }
 
     /* Initialize child_infos list and lock */
@@ -471,6 +511,9 @@ static void do_fork(void* f_args) {
   if (!success) {
     printf("Fork failed in do_fork with parent PID: %d\n", parent_thread->tid);
     if (new_pcb != NULL) {
+      #ifdef VM
+      spt_destroy(&new_pcb->spt);
+      #endif
       if (new_pcb->pagedir != NULL) {
         pagedir_destroy(new_pcb->pagedir);
       }
@@ -560,9 +603,11 @@ pid_t process_fork(void) {
 
 /* Free the current process's resources. */
 void process_exit(int status) {
-  // printf("%s: exit(%d)\n", thread_current()->pcb->process_name, status);
   struct thread* cur = thread_current();
   cur->exit_status = status; // Store status for parent
+  if (cur->pcb != NULL && cur->pcb->main_thread == cur) {
+    printf("%s: exit(%d)\n", cur->pcb->process_name, status);
+  }
 
   /* Implicitly wait for any forked children that haven't been waited on. */
   if (cur->pcb != NULL) {
@@ -582,49 +627,12 @@ void process_exit(int status) {
   if (cur->self_child_info != NULL) {
     struct child_info* ci = cur->self_child_info;
     ci->exit_status = status;
-    sema_up(&ci->wait_sema);
+    sema_up(&ci->join_sema); // In case parent is joining on this thread
+    sema_up(&ci->wait_sema); // In case parent is waiting on forked child
   }
 
-  uint32_t* pd = NULL;
-
-  /* As this process is exiting, it must clean up all child_info structures. */
-  if (cur->pcb != NULL) {
-    struct list* child_list = &cur->pcb->child_infos;
-    cur->pcb->is_cleaned_up = true;
-    while (!list_empty(child_list)) {
-      struct list_elem* e = list_pop_front(child_list);
-      struct child_info* ci = list_entry(e, struct child_info, elem);
-      free(ci);
-    }
-    
-    /* Close all open files. */
-    for (int i = 2; i < 128; i++) {
-      if (cur->pcb->fd_table[i] != NULL) {
-        file_close(cur->pcb->fd_table[i]);
-        cur->pcb->fd_table[i] = NULL;
-      }
-    }
-
-    /* Close the executable file held open to deny writes during execution. */
-    if (cur->pcb->exe_file != NULL) {
-      file_close(cur->pcb->exe_file);
-      cur->pcb->exe_file = NULL;
-    }
-
-    /* Reset user synchronization metadata. */
-    for (int i = 0; i < 64; i++) {
-      cur->pcb->lock_used[i] = false;
-      cur->pcb->sema_used[i] = false;
-    }
-
-    pd = cur->pcb->pagedir;
-    cur->pcb->pagedir = NULL;
-  }
-  
-  if (pd != NULL) {
-    pagedir_activate(NULL);
-    pagedir_destroy(pd);
-  }
+  /* Clean up PCB resources */
+  pcb_cleanup(cur->pcb);
 
   thread_exit();
 }
@@ -727,7 +735,7 @@ bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_a
   t->pcb->pagedir = pagedir_create();
   if (t->pcb->pagedir == NULL)
     goto done;
-  process_activate();
+  process_activate(); // Activate the new page directory
 
   /* Open executable file. filesys_open with executable=true will call file_deny_write(). */
   file = filesys_open(file_name, true);
@@ -745,7 +753,6 @@ bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_a
     /* Do not call file_close(file) on success path; it will be closed in process_exit(). */
   }
   
-
   /* Read and verify executable header. */
   if (file_read(file, &ehdr, sizeof ehdr) != sizeof ehdr ||
       memcmp(ehdr.e_ident, "\177ELF\1\1\1", 7) || ehdr.e_type != 2 || ehdr.e_machine != 3 ||
@@ -818,15 +825,13 @@ done:
   if (!success) {
     /* On failure, close the file we opened (if any). */
     file_close(file);
-    if (t->pcb != NULL)
+    if (t->pcb != NULL) {
       t->pcb->exe_file = NULL;
+    }
+      
   }
   return success;
 }
-
-/* load() helpers. */
-
-static bool install_page(void* upage, void* kpage, bool writable);
 
 /* Checks whether PHDR describes a valid, loadable segment in
    FILE and returns true if so, false otherwise. */
@@ -899,6 +904,15 @@ static bool load_segment(struct file* file, off_t ofs, uint8_t* upage, uint32_t 
     size_t page_read_bytes = read_bytes < PGSIZE ? read_bytes : PGSIZE;
     size_t page_zero_bytes = PGSIZE - page_read_bytes;
 
+    #ifdef VM
+    /* Add the page to the supplemental page table as a file-backed page. */
+    struct supplemental_page_entry* spte = spt_install_file(&thread_current()->pcb->spt, upage, file, ofs,
+                                                            page_read_bytes, writable);
+    ofs += page_read_bytes;
+    if (spte == NULL) {
+      return false;
+    }
+    #else
     /* Get a page of memory. */
     uint8_t* kpage = palloc_get_page(PAL_USER);
     if (kpage == NULL)
@@ -916,6 +930,7 @@ static bool load_segment(struct file* file, off_t ofs, uint8_t* upage, uint32_t 
       palloc_free_page(kpage);
       return false;
     }
+    #endif
 
     /* Advance. */
     read_bytes -= page_read_bytes;
@@ -951,10 +966,20 @@ static bool load_segment(struct file* file, off_t ofs, uint8_t* upage, uint32_t 
   +----------------+
 */
 static bool setup_stack(void** esp, struct thread_args* args) {
+  #ifdef VM
+  struct supplemental_page_entry* spte = allocate_stack_page();
+  if (spte == NULL) {
+    return false;
+  }
+  void* upage = spte->upage;
+  #else
   void* upage = allocate_stack_page();
+  #endif
+  printf("Stack allocated at %p\n", upage);
   if (upage == NULL) {
     return false;
   }
+  args->child_info->upage = upage;
   *esp = upage + PGSIZE;
 
   char* argv_addr[args->argc];
@@ -990,8 +1015,6 @@ static bool setup_stack(void** esp, struct thread_args* args) {
     *(char**)*esp = argv_addr[i];
   }
 
-  // *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
-
   /* Store argv */
   char** argv = *esp;
   *esp -= sizeof(char**); // 4 bit
@@ -1004,19 +1027,47 @@ static bool setup_stack(void** esp, struct thread_args* args) {
   /* Store return address */
   *esp -= sizeof(void*); // 4 bit
   *(void**)*esp = NULL;
-  
-  // *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
+
+  #ifdef VM
+  frame_unpin(spte->frame);
+  #endif
 
   return true;
 }
 
+#ifdef VM
+/* Finds a free user virtual page for a new stack, allocates a
+   physical page for it, and maps it. Returns the user virtual
+   address of the page base on success, NULL on failure. */
+static struct supplemental_page_entry* allocate_stack_page(void) {
+  struct thread* t = thread_current();
+  struct supplemental_page_table* spt = &t->pcb->spt;
+  void* upage = ((uint8_t*)PHYS_BASE) - PGSIZE;
+  while (spt_find(spt, upage) != NULL) {
+    upage -= PGSIZE;
+    if (upage < ((uint8_t*)PHYS_BASE) - (1 << 23)) {
+      return NULL;
+    }
+  }
+  struct supplemental_page_entry* spte = spt_install_zero(spt, upage, true);
+  if (spte == NULL) {
+    return NULL;
+  }
+  struct frame* f = frame_allocate();
+  if (f == NULL) {
+    spt_remove_entry(spt, spte);
+    return NULL;
+  }
+  frame_attach(f, spte);
+  install_page(upage, f->kpage, true);
+  return spte;
+}
+#else
 /* Finds a free user virtual page for a new stack, allocates a
    physical page for it, and maps it. Returns the user virtual
    address of the page base on success, NULL on failure. */
 static void* allocate_stack_page(void) {
-  uint8_t* kpage;
-  void* upage;
-
+  void* kpage;
   /* Allocate a physical page for the stack. */
   kpage = palloc_get_page(PAL_USER | PAL_ZERO);
   if (kpage == NULL) {
@@ -1024,11 +1075,11 @@ static void* allocate_stack_page(void) {
   }
 
   /* Find an available user virtual address for the stack. */
-  upage = ((uint8_t*)PHYS_BASE) - PGSIZE;
+  void* upage = ((uint8_t*)PHYS_BASE) - PGSIZE;
   while (pagedir_get_page(thread_current()->pcb->pagedir, upage) != NULL) {
     upage -= PGSIZE;
     // Set a limit for stack allocation, e.g., 8MB total stack space for the process.
-    if (upage < ((uint8_t*)PHYS_BASE) - (1 << 23)) { 
+    if (upage < ((uint8_t*)PHYS_BASE) - (1 << 23)) {
       palloc_free_page(kpage);
       return NULL; // Out of stack space
     }
@@ -1039,9 +1090,11 @@ static void* allocate_stack_page(void) {
     palloc_free_page(kpage);
     return NULL;
   }
-
-  return upage;
+  
+  return upage; 
 }
+
+#endif
 
 /* Adds a mapping from user virtual address UPAGE to kernel
    virtual address KPAGE to the page table.
@@ -1080,10 +1133,19 @@ static bool setup_thread(void (**eip)(void), void** esp, struct pthread_args* ar
   pthread_fun tf = args->fun;
   void* arg = args->arg;
 
+  #ifdef VM
+  struct supplemental_page_entry* spte = allocate_stack_page();
+  if (spte == NULL) {
+    return false;
+  }
+  void* upage = spte->upage;
+  #else
   void* upage = allocate_stack_page();
+  #endif
   if (upage == NULL) {
     return false;
   }
+  args->child_info->upage = upage; // Store the stack pointer in child_info
 
   *esp = upage + PGSIZE;
 
@@ -1109,11 +1171,15 @@ static bool setup_thread(void (**eip)(void), void** esp, struct pthread_args* ar
   /* Set the entry point to the stub function. */
   *eip = (void (*)(void))sf;
 
+  #ifdef VM
+  frame_unpin(spte->frame);
+  #endif
+
   return true;
 }
 
 /* Starts a new thread with a new user stack running SF, which takes
-   TF and ARG as arguments on its user stack. This new thread may be
+   TF AND ARG as arguments on its user stack. This new thread may be
    scheduled (and may even exit) before pthread_execute () returns.
    Returns the new thread's TID or TID_ERROR if the thread cannot
    be created properly.
@@ -1135,6 +1201,7 @@ tid_t pthread_execute(stub_fun sf, pthread_fun tf, void* arg) {
 
   /* Create a child_info struct for the new thread. */
   struct child_info* child_info = malloc(sizeof(struct child_info));
+  args->child_info = child_info;
   if (child_info == NULL) {
     free(args);
     return TID_ERROR;
@@ -1185,6 +1252,7 @@ static void start_pthread(void* exec_) {
   ASSERT(args->magic == MAGIC); // check magic number
 
   t->pcb = args->pcb; // set the PCB of the new thread
+  t->pcb->ref_count++;
   
   process_activate(); // activate the process's page directory
 
@@ -1265,9 +1333,6 @@ tid_t pthread_join(tid_t tid) {
 
   sema_down(&child_info->join_sema);
 
-  list_remove(&child_info->elem);
-  free(child_info);
-
   return tid;
 }
 
@@ -1289,7 +1354,9 @@ void pthread_exit(void) {
     NOT_REACHED();
   }
 
-  if (t->pcb == NULL || t->pcb->is_cleaned_up) {
+  thread_cleanup_stack(t);
+
+  if (!pcb_cleanup(t->pcb)) {
     thread_exit();
   }
 
@@ -1300,7 +1367,7 @@ void pthread_exit(void) {
     sema_up(&ci->wait_sema);
     sema_up(&ci->join_sema);
   }
-  // printf("%s: exit(%d)\n", thread_current()->pcb->process_name, t->exit_status);
+
   thread_exit();
 }
 
@@ -1321,7 +1388,6 @@ void pthread_exit_main(void) {
     struct child_info* self_info = cur->self_child_info;
     self_info->exit_status = cur->exit_status;
     sema_up(&self_info->join_sema);
-    sema_up(&self_info->wait_sema); 
   }
 
   while (true) {
@@ -1358,6 +1424,82 @@ void pthread_exit_main(void) {
 
     sema_down(&target_info->join_sema);
   }
-  printf("%s: exit(%d)\n", thread_current()->pcb->process_name, cur->exit_status);
   process_exit(cur->exit_status);
+}
+
+static bool pcb_cleanup(struct process* pcb) {
+  if (pcb == NULL) {
+    return false;
+  }
+
+  pcb->ref_count--;
+  if (pcb->ref_count > 0) {
+    return true;
+  }
+
+  /* Clean up all child_info structures. */
+  struct list* child_list = &pcb->child_infos;
+  while (!list_empty(child_list)) {
+    struct list_elem* e = list_pop_front(child_list);
+    struct child_info* ci = list_entry(e, struct child_info, elem);
+    free(ci);
+  }
+
+  /* Close all open files. */
+  for (int i = 2; i < 128; i++) {
+    if (pcb->fd_table[i] != NULL) {
+      file_close(pcb->fd_table[i]);
+      pcb->fd_table[i] = NULL;
+    }
+  }
+
+  /* Close the executable file held open to deny writes during execution. */
+  if (pcb->exe_file != NULL) {
+    file_close(pcb->exe_file);
+    pcb->exe_file = NULL;
+  }
+
+  /* Reset user synchronization metadata. */
+  for (int i = 0; i < 64; i++) {
+    pcb->lock_used[i] = false;
+    pcb->sema_used[i] = false;
+  }
+
+  #ifdef VM
+  spt_destroy(&pcb->spt);
+  #endif
+
+  uint32_t* pd = NULL;
+  pd = pcb->pagedir;
+  pcb->pagedir = NULL;
+  if (pd != NULL) {
+    pagedir_activate(NULL);
+    pagedir_destroy(pd);
+  }
+
+  free(pcb);
+  return false;
+}
+
+static void thread_cleanup_stack(struct thread* t) {
+  if (t == NULL || t->self_child_info == NULL || t->self_child_info->upage == NULL) {
+    return;
+  }
+
+  void* upage = t->self_child_info->upage;
+  struct process* pcb = t->pcb;
+
+#ifdef VM
+  struct supplemental_page_entry* spte = spt_find(&pcb->spt, upage);
+  if (spte != NULL) {
+    frame_detach(spte);
+    spt_remove_entry(&pcb->spt, spte);
+  }
+#else
+  uint8_t* kpage = pagedir_get_page(pcb->pagedir, upage);
+  if (kpage != NULL) {
+    pagedir_clear_page(pcb->pagedir, upage);
+    palloc_free_page(kpage);
+  }
+#endif
 }

@@ -7,6 +7,10 @@
 #include "threads/thread.h"
 #include "threads/vaddr.h"
 
+#ifdef VM
+#include "vm/page.h"
+#endif
+
 /* Number of page faults processed. */
 static long long page_fault_cnt;
 
@@ -149,7 +153,6 @@ static void page_fault(struct intr_frame* f) {
   /* Check for obviously invalid user addresses */
   if (fault_addr == NULL || fault_addr >= PHYS_BASE) {
     /* NULL pointer access or attempt to access kernel space */
-    printf("%s: exit(-1)\n", thread_current()->pcb->process_name);
     process_exit(-1);
     return;
   }
@@ -163,6 +166,11 @@ static void page_fault(struct intr_frame* f) {
    */
 
   /* For Project 2, treat any other page fault as invalid access */
-  printf("%s: exit(-1)\n", thread_current()->pcb->process_name);
+  #ifdef VM
+  struct process* pcb = thread_current()->pcb;
+  if (pcb != NULL && handle_page_fault(&pcb->spt, fault_addr, f->esp)) {
+      return; // Page fault handled successfully
+  }
+  #endif
   process_exit(-1);
 }

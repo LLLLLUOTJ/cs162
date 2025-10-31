@@ -5,11 +5,17 @@
 #include "threads/synch.h"
 #include <stdint.h>
 
+#ifdef VM
+#include "vm/page.h"
+#endif
+
 // At most 8MB can be allocated to the stack
 // These defines will be used in Project 2: Multithreading
 #define MAX_STACK_PAGES (1 << 11)
 #define MAX_THREADS 127
 #define PROCESS_MAGIC 0xdeadbeef
+#define MAX_LOCKS 128
+#define MAX_SEMAPHORES 128
 
 /* PIDs and TIDs are the same type. PID should be
    the TID of the main thread of the process */
@@ -27,6 +33,10 @@ struct child_info {
   bool join_waited;           /* True if a thread has already joined. */
   bool is_process;            /* True if the child is a process, false for a thread. */
   bool is_forked_child;       /* True if the child was created by fork. */
+  void* upage;                 /* User stack pointer for threads. */
+
+  struct semaphore load_sema; /* Semaphore for parent to wait on load completion. */
+  bool load_success;          /* True if loading was successful. */
 };
 
 /* Thread functions (Project 2: Multithreading) */
@@ -49,16 +59,20 @@ struct process {
   struct file* exe_file;      /* Executable file kept open to deny writes */
   struct list child_infos;    /* List of child_info structs. */
   struct lock child_lock;     /* Lock for child_infos list. */
-  bool is_cleaned_up;  /* True if process resources have been cleaned up */
+  int ref_count;            /* Reference count for process. */
   
   /* User space synchronization objects */
-  struct lock user_locks[64]; /* Kernel locks for user space */
-  bool lock_used[64];         /* Track which locks are in use */
+  struct lock user_locks[MAX_LOCKS]; /* Kernel locks for user space */
+  bool lock_used[MAX_LOCKS];         /* Track which locks are in use */
   struct lock lock_table_lock;/* Protect the lock table */
-  struct semaphore user_semas[64]; /* Kernel semaphores for user space */
-  bool sema_used[64];              /* Track which semaphores are in use */
+  struct semaphore user_semas[MAX_SEMAPHORES]; /* Kernel semaphores for user space */
+  bool sema_used[MAX_SEMAPHORES];              /* Track which semaphores are in use */
   struct lock sema_table_lock;     /* Protect the semaphore table */
   unsigned magic;             /* Magic number for detecting corruption. */
+
+  #ifdef VM
+  struct supplemental_page_table spt; /* Supplemental Page Table */
+  #endif
 };
 
 void userprog_init(void);

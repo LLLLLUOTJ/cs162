@@ -1,6 +1,8 @@
 #include "userprog/syscall.h"
 #include <stdio.h>
 #include <syscall-nr.h>
+#include <stdint.h>
+#include <stdbool.h>
 #include "threads/interrupt.h"
 #include "threads/thread.h"
 #include "userprog/process.h"
@@ -17,14 +19,82 @@ static void exit(int status);
 
 void syscall_init(void) { intr_register_int(0x30, 3, INTR_ON, syscall_handler, "syscall"); }
 
-static void is_valid_pointer(const void* ptr) {
-  if (ptr == NULL || !is_user_vaddr(ptr) || pagedir_get_page(thread_current()->pcb->pagedir, ptr) == (void*)NULL) {
+static bool validate_user_buffer(const void* ptr, size_t size);
+static bool validate_user_byte(const void* ptr);
+static void ensure_user_word(const void* ptr);
+static void ensure_user_byte(const void* ptr);
+static void ensure_user_buffer(const void* ptr, size_t size);
+
+static bool validate_user_buffer(const void* ptr, size_t size) {
+  struct thread* cur = thread_current();
+  if (size == 0) {
+    return true;
+  }
+  if (cur->pcb == NULL || cur->pcb->pagedir == NULL || ptr == NULL) {
+    return false;
+  }
+
+  uintptr_t start = (uintptr_t)ptr;
+  uintptr_t end = start + size - 1;
+
+  if (end < start) {
+    return false;
+  }
+
+  if (!is_user_vaddr((void*)start) || !is_user_vaddr((void*)end)) {
+    return false;
+  }
+
+  uintptr_t page_start = (uintptr_t)pg_round_down((const void*)start);
+  uintptr_t page_end = (uintptr_t)pg_round_down((const void*)end);
+
+  for (uintptr_t page = page_start;; page += PGSIZE) {
+    if (pagedir_get_page(cur->pcb->pagedir, (const void*)page) == NULL) {
+      return false;
+    }
+    if (page == page_end) {
+      break;
+    }
+  }
+
+  return true;
+}
+
+static bool validate_flow(const void* ptr, size_t size) {
+  struct thread* cur = thread_current();
+  if (size == 0) {
+    return true;
+  }
+  if (cur->pcb == NULL || cur->pcb->pagedir == NULL || ptr == NULL) {
+    return true;
+  }
+
+  uintptr_t start = (uintptr_t)ptr;
+  uintptr_t end = start + size - 1;
+
+  if (is_user_vaddr((void*)start - 4 * sizeof(uint32_t)) && !is_user_vaddr((void*)end)) {
+    return false;
+  }
+
+  return true;
+}
+
+static bool validate_user_byte(const void* ptr) {
+  return validate_user_buffer(ptr, sizeof(uint8_t));
+}
+
+static void ensure_user_buffer(const void* ptr, size_t size) {
+  if (!validate_user_buffer(ptr, size)) {
     exit(-1);
   }
 }
 
-static bool is_pointer_valid(const void* ptr) {
-  return ptr != NULL && is_user_vaddr(ptr) && pagedir_get_page(thread_current()->pcb->pagedir, ptr) != NULL;
+static void ensure_user_word(const void* ptr) {
+  ensure_user_buffer(ptr, sizeof(uint32_t));
+}
+
+static void ensure_user_byte(const void* ptr) {
+  ensure_user_buffer(ptr, sizeof(uint8_t));
 }
 
 static int practice(int i) {
@@ -37,7 +107,7 @@ static int allocate_user_lock(void) {
   if (cur->pcb == NULL) return -1;
   
   lock_acquire(&cur->pcb->lock_table_lock);
-  for (int i = 0; i < 64; i++) {
+  for (int i = 0; i < MAX_LOCKS; i++) {
     if (!cur->pcb->lock_used[i]) {
       cur->pcb->lock_used[i] = true;
       lock_init(&cur->pcb->user_locks[i]);
@@ -51,18 +121,9 @@ static int allocate_user_lock(void) {
 
 static struct lock* get_user_lock(int lock_id) {
   struct thread* cur = thread_current();
-  if (cur->pcb == NULL || lock_id < 0 || lock_id >= 64) return NULL;
+  if (cur->pcb == NULL || lock_id < 0 || lock_id >= MAX_LOCKS) return NULL;
   if (!cur->pcb->lock_used[lock_id]) return NULL;
   return &cur->pcb->user_locks[lock_id];
-}
-
-static void free_user_lock(int lock_id) {
-  struct thread* cur = thread_current();
-  if (cur->pcb == NULL || lock_id < 0 || lock_id >= 64) return;
-  
-  lock_acquire(&cur->pcb->lock_table_lock);
-  cur->pcb->lock_used[lock_id] = false;
-  lock_release(&cur->pcb->lock_table_lock);
 }
 
 static int allocate_user_sema(void) {
@@ -70,7 +131,7 @@ static int allocate_user_sema(void) {
   if (cur->pcb == NULL) return -1;
 
   lock_acquire(&cur->pcb->sema_table_lock);
-  for (int i = 0; i < 64; i++) {
+  for (int i = 0; i < MAX_SEMAPHORES; i++) {
     if (!cur->pcb->sema_used[i]) {
       cur->pcb->sema_used[i] = true;
       lock_release(&cur->pcb->sema_table_lock);
@@ -83,8 +144,9 @@ static int allocate_user_sema(void) {
 
 static struct semaphore* get_user_sema(int sema_id) {
   struct thread* cur = thread_current();
-  if (cur->pcb == NULL || sema_id < 0 || sema_id >= 64)
+  if (cur->pcb == NULL || sema_id < 0 || sema_id >= MAX_SEMAPHORES) {
     return NULL;
+  }
   if (!cur->pcb->sema_used[sema_id])
     return NULL;
   return &cur->pcb->user_semas[sema_id];
@@ -95,14 +157,13 @@ static void halt(void) {
 }
 
 static void exit(int status) {
-  printf("%s: exit(%d)\n", thread_current()->pcb->process_name, status);
-  thread_current()->exit_status = status;
+  thread_current()->pcb->main_thread->exit_status = status;
   process_exit(status);
-  // pthread_exit();
 }
 
 static pid_t exec(const char* cmd_line) {
-  is_valid_pointer(cmd_line);
+  ensure_user_byte(cmd_line);
+  ensure_user_buffer(cmd_line, 4); // at least null terminator
   pid_t pid = process_execute(cmd_line);
   if (pid == TID_ERROR) {
     return -1;
@@ -119,7 +180,7 @@ static pid_t fork(void) {
 }
 
 static bool create(const char* file, unsigned initial_size) {
-  is_valid_pointer(file);
+  ensure_user_byte(file);
   if (file == NULL) {
     exit(-1);
   }
@@ -127,12 +188,15 @@ static bool create(const char* file, unsigned initial_size) {
 }
 
 static bool remove(const char* file) {
-  is_valid_pointer(file);
+  ensure_user_byte(file);
   return filesys_remove(file);
 }
 
 static int open(const char* file) {
-  is_valid_pointer(file);
+  if (!validate_flow(file, 1)) {
+    return -1;
+  }
+  ensure_user_byte(file);
   struct file* f = filesys_open(file, false);
   if (f == NULL) {
     return -1;
@@ -145,7 +209,12 @@ static int filesize(int fd) {
 }
 
 static int read(int fd, void* buffer, unsigned size) {
-  is_valid_pointer(buffer);
+  if (!validate_user_buffer(buffer, size)) {
+    exit(-1);
+  }
+  if (fd < 0 || fd > 128) {
+    return -1;
+  }
   struct file* file = get_file(fd);
   if (file == NULL || buffer == NULL) {
     return -1;
@@ -154,14 +223,16 @@ static int read(int fd, void* buffer, unsigned size) {
 }
 
 static int write(int fd, const void* buffer, unsigned size) {
-  is_valid_pointer(buffer);
+  if (!validate_user_buffer(buffer, size)) {
+    exit(-1);
+  }
   if (fd == 1) {
     putbuf(buffer, size);
     return size;
   }
   struct file* file = get_file(fd);
   if (file == NULL) {
-    return -1;
+    exit(-1);
   }
   int bytes_written = file_write(file, buffer, size);
   if (bytes_written == -1) {
@@ -206,7 +277,7 @@ static tid_t sys_pthread_join(tid_t tid) {
 }
 
 static void syscall_handler(struct intr_frame* f) {
-  is_valid_pointer(f->esp);
+  ensure_user_word(f->esp);
   uint32_t* args = ((uint32_t*)f->esp);
   thread_current()->if_saved = *f;
 
@@ -221,75 +292,88 @@ static void syscall_handler(struct intr_frame* f) {
   // printf("System call number: %d\n", args[0]);
 
   if (args[0] == SYS_EXIT) { // 1
-    is_valid_pointer(args + 1);
+    ensure_user_word(args + 1);
     f->eax = args[1];
     exit(args[1]);
   } else if (args[0] == SYS_PRACTICE) { // 13
-    is_valid_pointer(args + 1);
+    ensure_user_word(args + 1);
     f->eax = practice(args[1]);
   } else if (args[0] == SYS_HALT) { // 0
     halt();
   } else if (args[0] == SYS_EXEC) { // 2
-    is_valid_pointer(args + 1);
+    ensure_user_word(args + 1);
     f->eax = exec((const char*)args[1]);
   } else if (args[0] == SYS_WAIT) { // 3
-    is_valid_pointer(args + 1);
+    ensure_user_word(args + 1);
+    if (args[1] < 0) {
+      f->eax = -1;
+      return;
+    }
     f->eax = wait(args[1]);
   } else if (args[0] == SYS_FORK) { // 25
     f->eax = fork();
   } else if (args[0] == SYS_CREATE) { // 4
-    is_valid_pointer(args + 1);
-    is_valid_pointer(args + 2);
+    ensure_user_word(args + 1);
+    ensure_user_word(args + 2);
     f->eax = create((const char*)args[1], args[2]);
   } else if (args[0] == SYS_REMOVE) { // 5
-    is_valid_pointer(args + 1);
+    ensure_user_word(args + 1);
     f->eax = remove((const char*)args[1]);
   } else if (args[0] == SYS_OPEN) { // 6
-    is_valid_pointer(args + 1);
+    ensure_user_word(args + 1);
     f->eax = open((const char*)args[1]);
   } else if (args[0] == SYS_FILESIZE) { // 7
-    is_valid_pointer(args + 1);
+    ensure_user_word(args + 1);
     f->eax = filesize(args[1]);
   } else if (args[0] == SYS_READ) { // 8
-    is_valid_pointer(args + 1);
-    is_valid_pointer(args + 2);
-    is_valid_pointer(args + 3);
+    ensure_user_word(args + 1);
+    ensure_user_word(args + 2);
+    ensure_user_word(args + 3);
     f->eax = read(args[1], (void*)args[2], args[3]);
   } else if (args[0] == SYS_WRITE) { // 9
-    is_valid_pointer(args + 1);
-    is_valid_pointer(args + 2);
-    is_valid_pointer(args + 3);
+    ensure_user_word(args + 1);
+    ensure_user_word(args + 2);
+    ensure_user_word(args + 3);
     f->eax = write(args[1], (const void*)args[2], args[3]);
   } else if (args[0] == SYS_SEEK) { // 10
-    is_valid_pointer(args + 1);
-    is_valid_pointer(args + 2);
+    ensure_user_word(args + 1);
+    ensure_user_word(args + 2);
     seek(args[1], args[2]);
   } else if (args[0] == SYS_TELL) { // 11
-    is_valid_pointer(args + 1);
+    ensure_user_word(args + 1);
     f->eax = tell(args[1]);
   } else if (args[0] == SYS_CLOSE) { // 12
-    is_valid_pointer(args + 1);
+    ensure_user_word(args + 1);
     close(args[1]);
   } else if (args[0] == SYS_PT_CREATE) { // 14
+    ensure_user_word(args + 1);
+    ensure_user_word(args + 2);
+    ensure_user_word(args + 3);
     f->eax = sys_pthread_create((stub_fun)args[1], (pthread_fun)args[2], (const void*)args[3]);
   } else if (args[0] == SYS_PT_EXIT) { // 15
     process_exit_thread();
   } else if (args[0] == SYS_PT_JOIN) { // 16
+    ensure_user_word(args + 1);
     f->eax = sys_pthread_join((tid_t)args[1]);
   } else if (args[0] == SYS_LOCK_INIT) { // 17
-    if (!is_pointer_valid((void*)args[1])) {
+    ensure_user_word(args + 1);
+    if (!validate_user_byte((void*)args[1])) {
       f->eax = false;
+      return;
+    }
+    int lock_id = allocate_user_lock();
+    if (lock_id >= 0) {
+      *(char*)args[1] = (char)lock_id; /* Store lock ID in user space */
+      f->eax = true;
     } else {
-      int lock_id = allocate_user_lock();
-      if (lock_id >= 0) {
-        *(char*)args[1] = (char)lock_id; /* Store lock ID in user space */
-        f->eax = true;
-      } else {
-        f->eax = false;
-      }
+      f->eax = false;
     }
   } else if (args[0] == SYS_LOCK_ACQUIRE) { // 18
-    is_valid_pointer((void*)args[1]);
+    ensure_user_word(args + 1);
+    if (!validate_user_byte((void*)args[1])) {
+      f->eax = false;
+      return;
+    }
     int lock_id = (int)(*(char*)args[1]);
     struct lock* lock = get_user_lock(lock_id);
     if (lock == NULL || lock_held_by_current_thread(lock)) {
@@ -300,7 +384,11 @@ static void syscall_handler(struct intr_frame* f) {
       f->eax = true; /* Success */
     }
   } else if (args[0] == SYS_LOCK_RELEASE) { // 19
-    is_valid_pointer((void*)args[1]);
+    ensure_user_word(args + 1);
+    if (!validate_user_byte((void*)args[1])) {
+      f->eax = false;
+      return;
+    }
     int lock_id = (int)(*(char*)args[1]);
     struct lock* lock = get_user_lock(lock_id);
     if (lock != NULL) {
@@ -316,7 +404,13 @@ static void syscall_handler(struct intr_frame* f) {
       f->eax = false; /* Invalid lock */
     }
   } else if (args[0] == SYS_SEMA_INIT) { // 20
-    if (!is_pointer_valid((void*)args[1]) || (int)args[2] < 0) {
+    ensure_user_word(args + 1);
+    ensure_user_word(args + 2);
+    if (!validate_user_byte((void*)args[1])) {
+      f->eax = false;
+      return;
+    }
+    if ((int)args[2] < 0) {
       f->eax = false;
     } else {
       int sema_id = allocate_user_sema();
@@ -330,7 +424,11 @@ static void syscall_handler(struct intr_frame* f) {
       }
     }
   } else if (args[0] == SYS_SEMA_DOWN) { // 21
-    is_valid_pointer((void*)args[1]);
+    ensure_user_word(args + 1);
+    if (!validate_user_byte((void*)args[1])) {
+      f->eax = false;
+      return;
+    }
     int sema_id = (int)(*(unsigned char*)args[1]);
     struct semaphore* sema = get_user_sema(sema_id);
     if (sema == NULL) {
@@ -340,7 +438,11 @@ static void syscall_handler(struct intr_frame* f) {
       f->eax = true;
     }
   } else if (args[0] == SYS_SEMA_UP) { // 22
-    is_valid_pointer((void*)args[1]);
+    ensure_user_word(args + 1);
+    if (!validate_user_byte((void*)args[1])) {
+      f->eax = false;
+      return;
+    }
     int sema_id = (int)(*(unsigned char*)args[1]);
     struct semaphore* sema = get_user_sema(sema_id);
     if (sema == NULL) {
