@@ -39,6 +39,7 @@
 #include "devices/ide.h"
 #include "filesys/filesys.h"
 #include "filesys/fsutil.h"
+#include "filesys/cache.h"
 #endif
 #ifdef VM
 #include "vm/frame.h"
@@ -103,12 +104,6 @@ int main(void) {
   malloc_init();
   paging_init();
 
-#ifdef VM
-  /* Initialize frame table, supplemental page table, and swap space. */
-  frame_table_init();
-  swap_init();
-#endif
-
   /* Segmentation. */
 #ifdef USERPROG
   tss_init();
@@ -138,8 +133,15 @@ int main(void) {
 #ifdef FILESYS
   /* Initialize file system. */
   ide_init();
+  cache_init();
   locate_block_devices();
   filesys_init(format_filesys);
+#endif
+
+#ifdef VM
+  /* Initialize frame table, supplemental page table, and swap space. */
+  frame_table_init();
+  swap_init();
 #endif
 
   printf("Boot complete.\n");

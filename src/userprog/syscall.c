@@ -7,12 +7,19 @@
 #include "threads/thread.h"
 #include "userprog/process.h"
 #include "devices/shutdown.h"
+#include "devices/input.h"
 #include "filesys/filesys.h"
 #include "filesys/file.h"
 #include "lib/kernel/console.h"
+#include "threads/malloc.h"
 #include "threads/vaddr.h"
 #include <stdlib.h>
+#include <string.h>
 #include "userprog/pagedir.h"
+
+#ifdef VM
+#include "vm/page.h"
+#endif
 
 static void syscall_handler(struct intr_frame*);
 static void exit(int status);
@@ -50,7 +57,13 @@ static bool validate_user_buffer(const void* ptr, size_t size) {
 
   for (uintptr_t page = page_start;; page += PGSIZE) {
     if (pagedir_get_page(cur->pcb->pagedir, (const void*)page) == NULL) {
+      #ifdef VM
+      if (spt_find(&cur->pcb->spt, (const void*)page) == NULL) {
+        return false;
+      }
+      #else
       return false;
+      #endif
     }
     if (page == page_end) {
       break;
@@ -212,14 +225,40 @@ static int read(int fd, void* buffer, unsigned size) {
   if (!validate_user_buffer(buffer, size)) {
     exit(-1);
   }
-  if (fd < 0 || fd > 128) {
+
+  if (size == 0) {
+    return 0;
+  }
+
+  if (fd == 0) {
+    uint8_t* dst = buffer;
+    for (unsigned i = 0; i < size; i++) {
+      dst[i] = input_getc();
+    }
+    return (int)size;
+  }
+
+  if (fd < 0 || fd >= 128) {
     return -1;
   }
+
   struct file* file = get_file(fd);
   if (file == NULL || buffer == NULL) {
     return -1;
   }
-  return file_read(file, buffer, size);
+
+  void* bounce = malloc(size);
+  if (bounce == NULL) {
+    exit(-1);
+  }
+
+  int bytes_read = file_read(file, bounce, size);
+  if (bytes_read > 0) {
+    memcpy(buffer, bounce, (size_t)bytes_read);
+  }
+
+  free(bounce);
+  return bytes_read;
 }
 
 static int write(int fd, const void* buffer, unsigned size) {
@@ -234,8 +273,19 @@ static int write(int fd, const void* buffer, unsigned size) {
   if (file == NULL) {
     exit(-1);
   }
-  int bytes_written = file_write(file, buffer, size);
-  if (bytes_written == -1) {
+  if (size == 0) {
+    return 0;
+  }
+
+  void* bounce = malloc(size);
+  if (bounce == NULL) {
+    exit(-1);
+  }
+
+  memcpy(bounce, buffer, size);
+  int bytes_written = file_write(file, bounce, size);
+  free(bounce);
+  if (bytes_written < 0) {
     exit(-1);
   }
   return bytes_written;
@@ -262,6 +312,27 @@ static void close(int fd) {
     pcb->fd_count--;
   }
   lock_release(&pcb->fd_lock);
+}
+
+
+static int sys_mmap(int fd, void* addr) {
+  #ifdef VM
+  if (addr == NULL || pg_ofs(addr) != 0) {
+    return -1;
+  }
+  return mmap(fd, addr);
+  #endif
+  return -1;
+}
+
+static void sys_munmap(int mmap_id) {
+  #ifdef VM
+  struct thread* cur = thread_current();
+  if (mmap_id < 0 || mmap_id >= MAX_MMAPS) {
+    return;
+  }
+  munmap(mmap_id, cur->pcb);
+  #endif
 }
 
 static tid_t sys_pthread_create(stub_fun sfun, pthread_fun tfun, const void* arg) {
@@ -454,9 +525,12 @@ static void syscall_handler(struct intr_frame* f) {
   } else if (args[0] == SYS_GET_TID) { // 23
     f->eax = thread_current()->tid;
   } else if (args[0] == SYS_MMAP) { // Project 3, not implemented yet
-    f->eax = -1; // Not implemented
+    ensure_user_word(args + 1);
+    ensure_user_word(args + 2);
+    f->eax = sys_mmap(args[1], (void*)args[2]);
   } else if (args[0] == SYS_MUNMAP) { // Project 3, not implemented yet
-    f->eax = -1; // Not implemented
+    ensure_user_word(args + 1);
+    sys_munmap(args[1]);
   } else if (args[0] == SYS_CHDIR || args[0] == SYS_MKDIR || args[0] == SYS_READDIR || args[0] == SYS_ISDIR || args[0] == SYS_INUMBER) {
     f->eax = -1; // Not implemented yet, but you can add these later.
   }

@@ -275,6 +275,8 @@ static bool load_page(struct supplemental_page_entry *spte) {
     return false;
   }
 
+  pagedir_set_writable(spte->owner->pagedir, spte->upage, spte->writable);
+
   frame_attach(frame, spte);
   frame_unpin(frame);
   spte->loaded = true;
@@ -325,4 +327,147 @@ static void spte_destroy(struct hash_elem *e, void *aux UNUSED) {
     swap_release(spte->swap_index);
 
   free(spte);
+}
+
+static int mint_allocate(void) {
+  for (int id = 0; id < MAX_MMAPS; id++) {
+    struct thread* cur = thread_current();
+    if (cur->pcb->mmap_list[id] == NULL) {
+      return id;
+    }
+  }
+  return -1;
+}
+
+int mmap(int fd, void* addr) {
+  if (addr == NULL || pg_ofs(addr) != 0)
+    return -1;
+
+  struct file* file = get_file(fd);
+  if (file == NULL)
+    return -1;
+
+  file = file_reopen(file);
+  if (file == NULL)
+    return -1;
+
+  int len = file_length(file);
+  if (len <= 0) {
+    file_close(file);
+    return -1;
+  }
+
+  struct thread* cur = thread_current();
+  lock_acquire(&cur->pcb->mmap_lock);
+  int mmap_id = mint_allocate();
+  lock_release(&cur->pcb->mmap_lock);
+  if (mmap_id == -1) {
+    file_close(file);
+    return -1;
+  }
+
+  struct supplemental_page_entry* head = NULL;
+  void* uaddr = addr;
+  int offset = 0;
+
+  while (len > 0) {
+    if (spt_find(&cur->pcb->spt, uaddr) != NULL) {
+      if (head != NULL) {
+        cur->pcb->mmap_list[mmap_id] = head;
+        munmap(mmap_id, cur->pcb);
+      } else {
+        file_close(file);
+      }
+      return -1;
+    }
+
+    int read_bytes = len >= PGSIZE ? PGSIZE : len;
+    struct supplemental_page_entry* spte =
+      spt_install_file(&cur->pcb->spt, uaddr, file, offset, read_bytes, true);
+    if (spte == NULL) {
+      if (head != NULL) {
+        cur->pcb->mmap_list[mmap_id] = head;
+        munmap(mmap_id, cur->pcb);
+      } else {
+        file_close(file);
+      }
+      return -1;
+    }
+
+    spte->mmap_id = mmap_id;
+    if (head == NULL) {
+      head = spte;
+      cur->pcb->mmap_list[mmap_id] = spte;
+    }
+
+    uaddr += PGSIZE;
+    offset += read_bytes;
+    len -= read_bytes;
+  }
+
+  return mmap_id;
+}
+
+void munmap(int mmap_id, struct process* proc) {
+  if (mmap_id < 0 || mmap_id >= MAX_MMAPS)
+    return;
+
+  lock_acquire(&proc->mmap_lock);
+  struct supplemental_page_entry* spte = proc->mmap_list[mmap_id];
+  if (spte == NULL) {
+    lock_release(&proc->mmap_lock);
+    return;
+  }
+  proc->mmap_list[mmap_id] = NULL;
+  lock_release(&proc->mmap_lock);
+
+  struct file* file = spte->file;
+
+  while (spte != NULL && spte->mmap_id == mmap_id) {
+    if (!spte->loaded && spte->type == PAGE_SWAP && spte->swap_index != (size_t)-1) {
+      if (!vm_handle_page_fault(proc, spte->upage, NULL))
+        PANIC("munmap: failed to reload swapped page");
+    }
+
+    if (spte->loaded) {
+      struct frame* frame = spte->frame;
+      void* kaddr = frame != NULL ? frame->kpage : pagedir_get_page(proc->pagedir, spte->upage);
+      bool dirty = pagedir_is_dirty(proc->pagedir, spte->upage) || spte->type == PAGE_SWAP;
+      if (frame != NULL)
+        frame_pin(frame);
+      if (dirty && kaddr != NULL && file != NULL)
+        file_write_at(file, kaddr, spte->file_read_bytes, spte->file_ofs);
+      pagedir_clear_page(proc->pagedir, spte->upage);
+      if (frame != NULL)
+        frame_unpin(frame);
+    }
+
+    struct supplemental_page_entry* next = spt_find(&proc->spt, spte->upage + PGSIZE);
+    spt_remove_entry(&proc->spt, spte);
+    spte = next;
+  }
+
+  if (file != NULL)
+    file_close(file);
+}
+
+void mmap_duplicate(struct supplemental_page_entry* parent, struct process* child) {
+  file_reopen(parent->file);
+  int mmap_id = parent->mmap_id;
+  bool overlap = false;
+  struct thread* cur = thread_current();
+  struct supplemental_page_entry* spte = parent;
+  while (spte != NULL && spte->mmap_id == mmap_id) {
+    struct supplemental_page_entry* new_spte = spt_install_file(&child->spt, spte->upage, spte->file, spte->file_ofs, spte->file_read_bytes, true);
+    if (new_spte == NULL) {
+      PANIC("mmap_duplicate: failed to duplicate mmap");
+    }
+    new_spte->mmap_id = mmap_id;
+    if (!overlap) {
+      child->mmap_list[mmap_id] = new_spte;
+    }
+    overlap = overlap || (spt_find(&child->spt, spte->upage) != NULL);
+    struct supplemental_page_entry* next_spte = spt_find(&cur->pcb->spt, spte->upage + PGSIZE);
+    spte = next_spte;
+  }
 }

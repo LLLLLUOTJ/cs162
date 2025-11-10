@@ -10,7 +10,7 @@
 #define SECTORS_PER_PAGE (PGSIZE / BLOCK_SECTOR_SIZE)
 
 /* The swap device. */
-static struct block *swap_block;
+static struct block *swap_block = NULL;
 
 /* Bitmap for tracking usage of swap slots. */
 static struct bitmap *swap_map;
@@ -35,10 +35,12 @@ static void swap_release_locked(size_t swap_index) {
   }
 }
 
+
 void swap_init(void) {
   swap_block = block_get_role(BLOCK_SWAP);
   if (swap_block == NULL) {
     /* No swap partition found, so we can't swap. */
+    PANIC("No swap device");
     return;
   }
 
@@ -142,5 +144,3 @@ size_t swap_refcount(size_t swap_index) {
   ASSERT(swap_index < swap_slot_count);
   return swap_refcounts[swap_index];
 }
-
-

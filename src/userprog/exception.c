@@ -141,7 +141,7 @@ static void page_fault(struct intr_frame* f) {
   user = (f->error_code & PF_U) != 0;
 
   /* Check if this is a user-mode page fault */
-  if (!user) {
+  if (!user && fault_addr >= PHYS_BASE) {
     /* Kernel page fault - this is a kernel bug */
     printf("Page fault at %p: %s error %s page in %s context.\n", fault_addr,
            not_present ? "not present" : "rights violation", 
@@ -169,6 +169,10 @@ static void page_fault(struct intr_frame* f) {
   #ifdef VM
   struct process* pcb = thread_current()->pcb;
   if (pcb != NULL && handle_page_fault(&pcb->spt, fault_addr, f->esp)) {
+      if (write && !pagedir_is_writable(pcb->pagedir, fault_addr)) {
+        process_exit(-1); // 权限错误：写违反许可，直接杀掉进程
+        return;
+      }
       return; // Page fault handled successfully
   }
   #endif

@@ -16,6 +16,7 @@
 #define PROCESS_MAGIC 0xdeadbeef
 #define MAX_LOCKS 128
 #define MAX_SEMAPHORES 128
+#define MAX_MMAPS 64
 
 /* PIDs and TIDs are the same type. PID should be
    the TID of the main thread of the process */
@@ -72,6 +73,8 @@ struct process {
 
   #ifdef VM
   struct supplemental_page_table spt; /* Supplemental Page Table */
+  struct supplemental_page_entry* mmap_list[MAX_MMAPS]; /* List of memory-mapped pages */
+  struct lock mmap_lock;    /* Lock for mmap list */
   #endif
 };
 

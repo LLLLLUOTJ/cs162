@@ -37,6 +37,7 @@ struct supplemental_page_entry {
     off_t file_ofs;                   /* Offset within FILE. */
     size_t file_read_bytes;           /* Bytes to read from FILE. */
     size_t swap_index;                /* Swap slot id (PAGE_SWAP). */
+    int mmap_id;                       /* ID of the mmap this page belongs to (if any). */
 };
 
 struct supplemental_page_table {
@@ -68,5 +69,8 @@ void spt_for_each(struct supplemental_page_table *spt, void (*func)(struct suppl
 
 /* Compatibility helpers for legacy call-sites. */
 bool handle_page_fault(struct supplemental_page_table *spt, uint8_t *fault_addr, void *esp);
+
+int mmap(int fd, void* addr);
+void munmap(int mmap_id, struct process* proc);
 
 #endif /* vm/page.h */

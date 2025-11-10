@@ -6,6 +6,7 @@
 #include "filesys/free-map.h"
 #include "filesys/inode.h"
 #include "filesys/directory.h"
+#include "filesys/cache.h"
 #include <stdbool.h>
 #include "threads/synch.h"
 
@@ -35,7 +36,10 @@ void filesys_init(bool format) {
 
 /* Shuts down the file system module, writing any unwritten data
    to disk. */
-void filesys_done(void) { free_map_close(); }
+void filesys_done(void) { 
+  cache_shutdown();
+  free_map_close(); 
+}
 
 /* Creates a file named NAME with the given INITIAL_SIZE.
    Returns true if successful, false otherwise.
@@ -61,7 +65,6 @@ bool filesys_create(const char* name, off_t initial_size) {
    Fails if no file named NAME exists,
    or if an internal memory allocation fails. */
 struct file* filesys_open(const char* name, bool executable) {
-  // printf("filesys_open: name=%s, exec=%d\n", name, executable);
   rw_lock_acquire(&filesys_lock, RW_WRITER);
   struct dir* dir = dir_open_root();
   struct inode* inode = NULL;

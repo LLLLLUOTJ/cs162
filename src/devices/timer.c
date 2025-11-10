@@ -8,6 +8,7 @@
 #include "threads/synch.h"
 #include "threads/thread.h"
 #include "threads/malloc.h"
+#include "filesys/cache.h"
 
 /* See [8254] for hardware details of the 8254 timer chip. */
 
@@ -17,6 +18,8 @@
 #if TIMER_FREQ > 1000
 #error TIMER_FREQ <= 1000 recommended
 #endif
+
+#define FLUSH_INTERVAL TIMER_FREQ /* Flush interval in ticks. */
 
 /* Number of timer ticks since OS booted. */
 static int64_t ticks;
@@ -161,6 +164,9 @@ static void timer_interrupt(struct intr_frame* args UNUSED) {
     }
     list_pop_front(&sleep_list);
     thread_unblock(se->thread);
+  }
+  if (ticks % FLUSH_INTERVAL == 0) {
+    set_pending_write_back(true);
   }
   thread_tick();
 }

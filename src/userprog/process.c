@@ -11,6 +11,7 @@
 #include "filesys/directory.h"
 #include "filesys/file.h"
 #include "filesys/filesys.h"
+#include "filesys/cache.h"
 #include "threads/flags.h"
 #include "threads/init.h"
 #include "threads/interrupt.h"
@@ -261,6 +262,10 @@ static void start_process(void* file_name_) {
       /* Initialize supplemental page table */
       if (success) {
         spt_init(&new_pcb->spt);
+        lock_init(&new_pcb->mmap_lock);
+        for (int i = 0; i < MAX_MMAPS; i++) {
+          new_pcb->mmap_list[i] = NULL;
+        }
       }
     #endif
 
@@ -421,7 +426,9 @@ static void do_fork(void* f_args) {
   struct fork_args* args = (struct fork_args*)f_args;
   struct thread* parent_thread = args->parent;
   struct intr_frame if_local;
-  memcpy(&if_local, args->if_copy, sizeof if_local);
+  memcpy(&if_local, args->if_copy, sizeof(struct intr_frame));
+  free(args->if_copy);
+  args->if_copy = NULL;
   struct child_info* child_info = args->child_info;
   bool success;
   struct thread* t = thread_current();
@@ -440,7 +447,7 @@ static void do_fork(void* f_args) {
         success = false;
     } else {
       #ifdef VM
-      success = spt_clone(&parent_thread->pcb->spt, &new_pcb->spt, new_pcb);
+      success = spt_clone(&new_pcb->spt, &parent_thread->pcb->spt, new_pcb);
       #else
       success = copy_page_table(parent_thread->pcb->pagedir, new_pcb->pagedir);
       #endif
@@ -506,6 +513,23 @@ static void do_fork(void* f_args) {
     for (int i = 0; i < 64; i++) {
       new_pcb->sema_used[i] = false;
     }
+
+    #ifdef VM
+    /* Initialize supplemental page table */
+    lock_init(&new_pcb->mmap_lock);
+    for (int i = 0; i < MAX_MMAPS; i++) {
+      if (parent_thread->pcb->mmap_list[i] != NULL) {
+        // Duplicate mmap entries
+        mmap_duplicate(parent_thread->pcb->mmap_list[i], new_pcb);
+        if (new_pcb->mmap_list[i] == NULL) {
+          success = false;
+          break;
+        }
+      } else {
+        new_pcb->mmap_list[i] = NULL;
+      }
+    }
+    #endif
   }
 
   if (!success) {
@@ -513,6 +537,11 @@ static void do_fork(void* f_args) {
     if (new_pcb != NULL) {
       #ifdef VM
       spt_destroy(&new_pcb->spt);
+      for (int i = 0; i < MAX_MMAPS; i++) {
+        if (new_pcb->mmap_list[i] != NULL) {
+          munmap(i, new_pcb);
+        }
+      }
       #endif
       if (new_pcb->pagedir != NULL) {
         pagedir_destroy(new_pcb->pagedir);
@@ -524,7 +553,7 @@ static void do_fork(void* f_args) {
     sema_up(args->sema);
     thread_exit();
   }
-  
+
   if_local.eax = 0; // return 0 to child
   pagedir_activate(new_pcb->pagedir);
   sema_up(args->sema);
@@ -595,7 +624,6 @@ pid_t process_fork(void) {
   }
 
   free(args->sema);
-  free(args->if_copy);
   free(args);
   
   return tid;
@@ -975,7 +1003,6 @@ static bool setup_stack(void** esp, struct thread_args* args) {
   #else
   void* upage = allocate_stack_page();
   #endif
-  printf("Stack allocated at %p\n", upage);
   if (upage == NULL) {
     return false;
   }
@@ -1001,14 +1028,13 @@ static bool setup_stack(void** esp, struct thread_args* args) {
     *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
   }
 
-  /* Store the argv addresses to the stack */
-  *esp -= sizeof(char*); // 4 bit
-  *(char**)*esp = NULL; // argv[argc] = NULL
-
   /* Word align the stack pointer */
   *esp = (void*)((uintptr_t)(*esp) & 0xfffffff0);
 
-  *esp -= sizeof(char*) * (4 - (args->argc + 2) % 4); // 4 bit, align for below
+  *esp -= sizeof(char*) * (3 - (args->argc + 2) % 4); // 4 bit, align for below
+
+  *esp -= sizeof(char*); // 4 bit, argv[argc + 1] = NULL
+  *(char**)*esp = NULL;
 
   for (i = args->argc - 1; i >= 0; i--) {
     *esp -= sizeof(char*); // 4 bit
@@ -1058,8 +1084,14 @@ static struct supplemental_page_entry* allocate_stack_page(void) {
     spt_remove_entry(spt, spte);
     return NULL;
   }
+  if (!install_page(upage, f->kpage, true)) {
+    frame_unpin(f);
+    spt_remove_entry(spt, spte);
+    return NULL;
+  }
   frame_attach(f, spte);
-  install_page(upage, f->kpage, true);
+  spte->loaded = true;
+  spte->swap_index = (size_t)-1;
   return spte;
 }
 #else
@@ -1466,6 +1498,12 @@ static bool pcb_cleanup(struct process* pcb) {
   }
 
   #ifdef VM
+  for (int i = 0; i < MAX_MMAPS; i++) {
+    if (pcb->mmap_list[i] != NULL) {
+      munmap(pcb->mmap_list[i]->mmap_id, pcb);
+    }
+  }
+  /* Destroy the supplemental page table. */
   spt_destroy(&pcb->spt);
   #endif
 

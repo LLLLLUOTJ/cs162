@@ -59,6 +59,7 @@ void file_close(struct file* file) {
       return;
     }
     file_allow_write(file);
+    // cache_clear_sector(inode_get_inumber(file->inode));
     inode_close(file->inode);
     free(file);
   }
