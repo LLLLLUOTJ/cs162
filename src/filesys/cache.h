@@ -1,6 +1,7 @@
 
 #include "devices/block.h"
 #include "filesys/filesys.h"
+#include "threads/synch.h"
 #include "stdbool.h"
 
 #define CACHE_SIZE 64  // Number of cache entries
@@ -10,7 +11,10 @@ struct cache_entry {
   bool dirty;
   bool valid;
   bool clock_bit;
+  bool loading;
   size_t access_count;
+  struct lock entry_lock;
+  struct condition ready;
   uint8_t data[BLOCK_SECTOR_SIZE];
 };
 

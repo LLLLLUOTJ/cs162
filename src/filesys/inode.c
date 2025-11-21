@@ -8,6 +8,7 @@
 #include "threads/malloc.h"
 #include "threads/synch.h"
 #include "filesys/cache.h"
+#include <stdio.h>
 
 /* Identifies an inode. */
 #define INODE_MAGIC 0x494e4f44
@@ -25,6 +26,11 @@ struct inode_disk {
   uint32_t unused[125]; /* Not used. */
 };
 
+/* Indirect block structure. */
+struct index_table {
+  block_sector_t indices[128];
+};
+
 /* Returns the number of sectors to allocate for an inode SIZE
    bytes long. */
 static inline size_t bytes_to_sectors(off_t size) { return DIV_ROUND_UP(size, BLOCK_SECTOR_SIZE); }
@@ -33,6 +39,10 @@ static inline size_t bytes_to_sectors(off_t size) { return DIV_ROUND_UP(size, BL
 struct inode {
   struct list_elem elem;  /* Element in inode list. */
   block_sector_t sector;  /* Sector number of disk location. */
+
+  block_sector_t blocks[8]; /* Array of data block sectors. */
+  block_sector_t indirect_block; /* Sector number of indirect block. */
+
   int open_cnt;           /* Number of openers. */
   bool removed;           /* True if deleted, false otherwise. */
   int deny_write_cnt;     /* 0: writes ok, >0: deny writes. */
@@ -227,6 +237,7 @@ off_t inode_read_at(struct inode* inode, void* buffer_, off_t size, off_t offset
     /* Disk sector to read, starting byte offset within sector. */
     rw_lock_acquire(&disk_lock, RW_READER);
     block_sector_t sector_idx = byte_to_sector(inode, offset);
+    printf("Reading sector idx: %u\n", sector_idx);
     rw_lock_release(&disk_lock, RW_READER);
     int sector_ofs = offset % BLOCK_SECTOR_SIZE;
 
@@ -242,7 +253,6 @@ off_t inode_read_at(struct inode* inode, void* buffer_, off_t size, off_t offset
 
     if (sector_ofs == 0 && chunk_size == BLOCK_SECTOR_SIZE) {
       /* Read full sector directly into caller's buffer. */
-      // block_read(fs_device, sector_idx, buffer + bytes_read);
       cache_read(sector_idx, buffer + bytes_read);
     } else {
       /* Read sector into bounce buffer, then partially copy
@@ -252,7 +262,6 @@ off_t inode_read_at(struct inode* inode, void* buffer_, off_t size, off_t offset
         if (bounce == NULL)
           break;
       }
-      // block_read(fs_device, sector_idx, bounce);
       cache_read(sector_idx, bounce);
       memcpy(buffer + bytes_read, bounce + sector_ofs, chunk_size);
     }
@@ -302,7 +311,6 @@ off_t inode_write_at(struct inode* inode, const void* buffer_, off_t size, off_t
 
     if (sector_ofs == 0 && chunk_size == BLOCK_SECTOR_SIZE) {
       /* Write full sector directly to disk. */
-      // block_write(fs_device, sector_idx, buffer + bytes_written);
       cache_write(sector_idx, buffer + bytes_written);
     } else {
       /* We need a bounce buffer. */
@@ -316,12 +324,10 @@ off_t inode_write_at(struct inode* inode, const void* buffer_, off_t size, off_t
              we're writing, then we need to read in the sector
              first.  Otherwise we start with a sector of all zeros. */
       if (sector_ofs > 0 || chunk_size < sector_left)
-        // block_read(fs_device, sector_idx, bounce);
         cache_read(sector_idx, bounce);
       else
         memset(bounce, 0, BLOCK_SECTOR_SIZE);
       memcpy(bounce + sector_ofs, buffer + bytes_written, chunk_size);
-      // block_write(fs_device, sector_idx, bounce);
       cache_write(sector_idx, bounce);
     }
 
