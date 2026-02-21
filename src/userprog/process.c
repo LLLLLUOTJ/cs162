@@ -269,6 +269,14 @@ static void start_process(void* file_name_) {
       }
     #endif
 
+    /* Set current working directory to parent's cwd */
+    struct thread* parent = args->child_info != NULL ? get_thread_by_tid(args->child_info->tid) : NULL;
+    if (parent != NULL && parent->pcb != NULL && parent->pcb->cwd != NULL) {
+      new_pcb->cwd = dir_reopen(parent->pcb->cwd);
+    } else {
+      new_pcb->cwd = dir_open_root();
+    }
+
   }
 
   /* Initialize interrupt frame and load executable. */
@@ -291,6 +299,9 @@ static void start_process(void* file_name_) {
     struct process* pcb_to_free = t->pcb;
     t->pcb = NULL;
     free(pcb_to_free);
+    if (new_pcb->cwd != NULL) {
+      dir_close(new_pcb->cwd);
+    }
   }
 
   /* Clean up. Exit on failure or jump to userspace */
@@ -554,6 +565,13 @@ static void do_fork(void* f_args) {
     thread_exit();
   }
 
+  /* Set current working directory to parent's cwd */
+  if (parent_thread->pcb != NULL && parent_thread->pcb->cwd != NULL) {
+    new_pcb->cwd = dir_reopen(parent_thread->pcb->cwd);
+  } else {
+    new_pcb->cwd = dir_open_root();
+  }
+
   if_local.eax = 0; // return 0 to child
   pagedir_activate(new_pcb->pagedir);
   sema_up(args->sema);
@@ -661,6 +679,7 @@ void process_exit(int status) {
 
   /* Clean up PCB resources */
   pcb_cleanup(cur->pcb);
+  cur->pcb = NULL;
 
   thread_exit();
 }

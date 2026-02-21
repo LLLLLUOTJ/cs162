@@ -32,6 +32,8 @@ static void ensure_user_word(const void* ptr);
 static void ensure_user_byte(const void* ptr);
 static void ensure_user_buffer(const void* ptr, size_t size);
 
+static bool isdir(int fd);
+
 static bool validate_user_buffer(const void* ptr, size_t size) {
   struct thread* cur = thread_current();
   if (size == 0) {
@@ -214,7 +216,15 @@ static int open(const char* file) {
   if (f == NULL) {
     return -1;
   }
-  return setup_fd(f);
+  int fd = setup_fd(f);
+  if (fd == -1) {
+    file_close(f);
+    return -1;
+  }
+  if (isdir(fd)) {
+    inode_deny_write(file_get_inode(f));
+  }
+  return fd;
 }
 
 static int filesize(int fd) {
@@ -239,6 +249,10 @@ static int read(int fd, void* buffer, unsigned size) {
   }
 
   if (fd < 0 || fd >= 128) {
+    return -1;
+  }
+
+  if (isdir(fd)) {
     return -1;
   }
 
@@ -268,6 +282,9 @@ static int write(int fd, const void* buffer, unsigned size) {
   if (fd == 1) {
     putbuf(buffer, size);
     return size;
+  }
+  if (isdir(fd)) {
+    return -1;
   }
   struct file* file = get_file(fd);
   if (file == NULL) {
@@ -345,6 +362,44 @@ static void process_exit_thread(void) {
 
 static tid_t sys_pthread_join(tid_t tid) {
   return pthread_join(tid);
+}
+
+static bool chdir(const char* dir) {
+  ensure_user_byte(dir);
+  return filesys_chdir(dir);
+}
+
+static bool mkdir(const char* dir) {
+  ensure_user_byte(dir);
+  return filesys_create_dir(dir);
+}
+
+static bool readdir(int fd, char* name) {
+  ensure_user_byte(name);
+  if (!isdir(fd)) {
+    return false;
+  }
+  struct file* f = get_file(fd);
+  if (f == NULL) {
+    return false;
+  }
+  return filesys_readdir(f, name);
+}
+
+static bool isdir(int fd) {
+  struct file* f = get_file(fd);
+  if (f == NULL) {
+    return false;
+  }
+  return filesys_isdir(f);
+}
+
+static int inumber(int fd) {
+  struct file* f = get_file(fd);
+  if (f == NULL) {
+    return -1;
+  }
+  return filesys_inumber(f);
 }
 
 static void syscall_handler(struct intr_frame* f) {
@@ -531,8 +586,22 @@ static void syscall_handler(struct intr_frame* f) {
   } else if (args[0] == SYS_MUNMAP) { // Project 3, not implemented yet
     ensure_user_word(args + 1);
     sys_munmap(args[1]);
-  } else if (args[0] == SYS_CHDIR || args[0] == SYS_MKDIR || args[0] == SYS_READDIR || args[0] == SYS_ISDIR || args[0] == SYS_INUMBER) {
-    f->eax = -1; // Not implemented yet, but you can add these later.
+  } else if (args[0] == SYS_CHDIR) { // Project 4, not implemented yet
+    ensure_user_word(args + 1);
+    f->eax = chdir((const char*)args[1]);
+  } else if (args[0] == SYS_MKDIR) { // Project 4, not implemented yet
+    ensure_user_word(args + 1);
+    f->eax = mkdir((const char*)args[1]);
+  } else if (args[0] == SYS_READDIR) { // Project 4, not implemented yet
+    ensure_user_word(args + 1);
+    ensure_user_word(args + 2);
+    f->eax = readdir(args[1], (char*)args[2]);
+  } else if (args[0] == SYS_ISDIR) { // Project 4, not implemented yet
+    ensure_user_word(args + 1);
+    f->eax = isdir(args[1]);
+  } else if (args[0] == SYS_INUMBER) { // Project 4, not implemented yet
+    ensure_user_word(args + 1);
+    f->eax = inumber(args[1]);
   }
   else {
     printf("Unknown system call number: %d\n", args[0]);

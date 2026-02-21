@@ -76,6 +76,8 @@ struct process {
   struct supplemental_page_entry* mmap_list[MAX_MMAPS]; /* List of memory-mapped pages */
   struct lock mmap_lock;    /* Lock for mmap list */
   #endif
+
+  struct dir* cwd;          /* Current working directory. */
 };
 
 void userprog_init(void);

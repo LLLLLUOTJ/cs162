@@ -163,7 +163,3 @@ off_t file_tell(struct file* file) {
   return file->pos;
 }
 
-/* Create */
-bool create(const char* file, unsigned initial_size) {
-  return inode_create(file, initial_size);
-}

@@ -17,4 +17,10 @@ bool filesys_create(const char* name, off_t initial_size);
 struct file* filesys_open(const char* name, bool executable);
 bool filesys_remove(const char* name);
 
+bool filesys_chdir(const char* dir);
+bool filesys_create_dir(const char* dir);
+bool filesys_readdir(struct file* dir, char* name);
+bool filesys_isdir(struct file* file);
+int filesys_inumber(struct file* file);
+
 #endif /* filesys/filesys.h */

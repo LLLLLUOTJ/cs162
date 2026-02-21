@@ -50,20 +50,25 @@ void free_map_open(void) {
 }
 
 /* Writes the free map to disk and closes the free map file. */
-void free_map_close(void) { file_close(free_map_file); }
+void free_map_close(void) { 
+  file_close(free_map_file); 
+  free_map_file = NULL;
+}
 
 /* Creates a new free map file on disk and writes the free map to
    it. */
 void free_map_create(void) {
   /* Create inode. */
-  if (!inode_create(FREE_MAP_SECTOR, bitmap_file_size(free_map)))
+  if (!inode_create(FREE_MAP_SECTOR, bitmap_file_size(free_map), false))
     PANIC("free map creation failed");
 
   /* Write bitmap to file. */
-  free_map_file = file_open(inode_open(FREE_MAP_SECTOR), false);
-  file_allow_write(free_map_file);
-  if (free_map_file == NULL)
+  struct file* f = NULL;
+  f = file_open(inode_open(FREE_MAP_SECTOR), false);
+  file_allow_write(f);
+  if (f == NULL)
     PANIC("can't open free map");
-  if (!bitmap_write(free_map, free_map_file))
+  if (!bitmap_write(free_map, f))
     PANIC("can't write free map");
+  free_map_file = f;
 }
