@@ -25,6 +25,7 @@ typedef tid_t pid_t;
 /* Unified child information for wait() and join(). */
 struct child_info {
   tid_t tid;                  /* TID of the child (process or thread). */
+  tid_t parent_tid;           /* TID of the parent thread. */
   struct list_elem elem;      /* List element for child_infos list. */
   int exit_status;            /* Exit status of the child. */
   struct semaphore wait_sema; /* Semaphore for parent to wait on. */

@@ -9,13 +9,10 @@
 #include "threads/synch.h"
 #include "filesys/cache.h"
 #include <stdio.h>
+#include "threads/thread.h"
 
 /* Identifies an inode. */
 #define INODE_MAGIC 0x494e4f44
-
-/* disk rw lock */
-struct rw_lock disk_lock;
-
 
 /* On-disk inode.
    Must be exactly BLOCK_SECTOR_SIZE bytes long. */
@@ -115,7 +112,6 @@ struct rw_lock open_inodes_lock;
 /* Initializes the inode module. */
 void inode_init(void) { 
   list_init(&open_inodes); 
-  rw_lock_init(&disk_lock);
   rw_lock_init(&open_inodes_lock);
 }
 
@@ -308,13 +304,10 @@ off_t inode_read_at(struct inode* inode, void* buffer_, off_t size, off_t offset
   uint8_t* buffer = buffer_;
   off_t bytes_read = 0;
   uint8_t* bounce = NULL;
-
   rw_lock_acquire(&inode->lock, RW_READER);
   while (size > 0) {
     /* Disk sector to read, starting byte offset within sector. */
-    rw_lock_acquire(&disk_lock, RW_READER);
     block_sector_t sector_idx = byte_to_sector(inode, offset);
-    rw_lock_release(&disk_lock, RW_READER);
     int sector_ofs = offset % BLOCK_SECTOR_SIZE;
 
     /* Bytes left in inode, bytes left in sector, lesser of the two. */
@@ -357,9 +350,9 @@ off_t inode_read_at(struct inode* inode, void* buffer_, off_t size, off_t offset
 
 /* Helper to allocate sector */
 static bool inode_allocate(struct inode *inode, off_t pos, block_sector_t *sector_ptr) {
-    off_t index = pos / BLOCK_SECTOR_SIZE; // Logical block index within the file
-    char zeros[BLOCK_SECTOR_SIZE];
-    memset(zeros, 0, BLOCK_SECTOR_SIZE);
+  off_t index = pos / BLOCK_SECTOR_SIZE; // Logical block index within the file
+  static char zeros[BLOCK_SECTOR_SIZE]; // avoid large stack allocation
+  memset(zeros, 0, BLOCK_SECTOR_SIZE);
 
     if (index < DIRECT_BLOCKS_COUNT) {
         if (inode->data.direct[index] == 0) {

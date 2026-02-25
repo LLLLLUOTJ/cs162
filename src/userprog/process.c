@@ -131,6 +131,7 @@ pid_t process_execute(const char* file_name) {
     return TID_ERROR;
   }
   child_info->tid = TID_ERROR; // Will be set later
+  child_info->parent_tid = cur->tid;
   child_info->is_process = true;
   child_info->waited = false;
   child_info->join_waited = false;
@@ -270,7 +271,7 @@ static void start_process(void* file_name_) {
     #endif
 
     /* Set current working directory to parent's cwd */
-    struct thread* parent = args->child_info != NULL ? get_thread_by_tid(args->child_info->tid) : NULL;
+    struct thread* parent = args->child_info != NULL ? get_thread_by_tid(args->child_info->parent_tid) : NULL;
     if (parent != NULL && parent->pcb != NULL && parent->pcb->cwd != NULL) {
       new_pcb->cwd = dir_reopen(parent->pcb->cwd);
     } else {
@@ -592,6 +593,7 @@ pid_t process_fork(void) {
     return TID_ERROR;
   }
   child_info->tid = TID_ERROR;
+  child_info->parent_tid = t->tid;
   child_info->is_process = true;
   child_info->waited = false;
   child_info->join_waited = false;
@@ -1077,6 +1079,8 @@ static bool setup_stack(void** esp, struct thread_args* args) {
   frame_unpin(spte->frame);
   #endif
 
+  uint32_t *ptr = (uint32_t *)*esp;
+
   return true;
 }
 
@@ -1258,6 +1262,7 @@ tid_t pthread_execute(stub_fun sf, pthread_fun tf, void* arg) {
     return TID_ERROR;
   }
   child_info->tid = TID_ERROR; // Will be set later
+  child_info->parent_tid = cur->tid;
   child_info->is_process = false;
   child_info->waited = false;
   child_info->join_waited = false;

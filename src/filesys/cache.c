@@ -2,8 +2,10 @@
 #include "devices/block.h"
 #include "threads/malloc.h"
 #include "threads/synch.h"
+#include "threads/thread.h"
 #include <stdbool.h>
 #include <string.h>
+#include <stdio.h>
 
 bool pending_write_back = false;
 
@@ -68,18 +70,20 @@ void cache_write(block_sector_t sector, const void *buffer) {
 }
 
 void cache_flush(bool force) {
-  lock_acquire(&cache_lock);
   for (size_t i = 0; i < CACHE_SIZE; i++) {
+    lock_acquire(&cache_lock);
     struct cache_entry *entry = &cache_entries[i];
-    if ((entry->dirty && entry->access_count > 0) || force) {
-      await_ready(entry);
+    bool do_write = (entry->dirty && entry->access_count > 0) || force;
+    entry->access_count = 0;
+    lock_release(&cache_lock);
+
+    if (do_write) {
       lock_acquire(&entry->entry_lock);
+      await_ready(entry);
       write_back(entry);
       lock_release(&entry->entry_lock);
     }
-    entry->access_count = 0;
   }
-  lock_release(&cache_lock);
   set_pending_write_back(false);
 }
 
@@ -98,10 +102,11 @@ static struct cache_entry *fetch_entry(block_sector_t sector) {
   lock_acquire(&cache_lock);
   struct cache_entry *entry = lookup_entry(sector);
   if (entry != NULL) {
+    /* Wait until the entry finishes loading, using the entry lock. */
+    lock_release(&cache_lock);
     lock_acquire(&entry->entry_lock);
     await_ready(entry);
-    lock_release(&cache_lock);
-    return entry;
+    return entry; /* entry_lock held by caller */
   }
 
   struct cache_entry *target = prepare_entry(sector);
@@ -109,13 +114,12 @@ static struct cache_entry *fetch_entry(block_sector_t sector) {
 
   block_read(fs_device, sector, target->data);
 
-  lock_acquire(&cache_lock);
+  /* Finish initializing the entry under its lock, then return with entry_lock held. */
   target->dirty = false;
   target->clock_bit = true;
   target->access_count = 0;
   target->loading = false;
-  cond_broadcast(&target->ready, &cache_lock);
-  lock_release(&cache_lock);
+  cond_broadcast(&target->ready, &target->entry_lock);
   return target;
 }
 
@@ -184,7 +188,7 @@ void set_pending_write_back(bool value) { pending_write_back = value; }
 
 static void await_ready(struct cache_entry *entry) {
   while (entry->loading)
-    cond_wait(&entry->ready, &cache_lock);
+    cond_wait(&entry->ready, &entry->entry_lock);
 }
 
 static struct cache_entry *prepare_entry(block_sector_t sector) {

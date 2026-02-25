@@ -1,3 +1,4 @@
+
 #include "vm/page.h"
 
 #include <stddef.h>
@@ -254,8 +255,7 @@ static bool load_page(struct supplemental_page_entry *spte) {
       memset(frame->kpage, 0, PGSIZE);
       ok = true;
       break;
-    case PAGE_FILE:
-      ok = load_from_file(spte, frame);
+    case PAGE_FILE:      ok = load_from_file(spte, frame);
       break;
     case PAGE_SWAP:
       ok = load_from_swap(spte, frame);
