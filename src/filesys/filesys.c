@@ -108,7 +108,11 @@ static struct dir* resolve_path(const char* path, char* file_name) {
       token = next_token;
       next_token = strtok_r(NULL, "/", &save_ptr);
   }
-  
+  if (strlen(token) > NAME_MAX) {
+      dir_close(dir);
+      free(path_copy);
+      return NULL;
+  }
   strlcpy(file_name, token, NAME_MAX + 1);
   free(path_copy);
   return dir;

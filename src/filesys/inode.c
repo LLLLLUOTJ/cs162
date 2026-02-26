@@ -213,8 +213,9 @@ struct inode* inode_open(block_sector_t sector) {
 
 /* Reopens and returns INODE. */
 struct inode* inode_reopen(struct inode* inode) {
-  if (inode != NULL)
+  if (inode != NULL) {
     inode->open_cnt++;
+  }
   return inode;
 }
 
@@ -420,7 +421,7 @@ static bool inode_allocate(struct inode *inode, off_t pos, block_sector_t *secto
    less than SIZE if end of file is reached or an error occurs.
    (Normally a write at end of file would extend the inode, but
    growth is not yet implemented.) */
-off_t inode_write_at(struct inode* inode, const void* buffer_, off_t size, off_t offset) {
+off_t inode_write_at(struct inode* inode, const void* buffer_, off_t size, off_t offset, bool is_dir) {
   const uint8_t* buffer = buffer_;
   off_t bytes_written = 0;
   uint8_t* bounce = NULL;
@@ -428,7 +429,7 @@ off_t inode_write_at(struct inode* inode, const void* buffer_, off_t size, off_t
   
   rw_lock_acquire(&inode->lock, RW_WRITER);
   
-  if (inode->deny_write_cnt) {
+  if (!is_dir && inode->deny_write_cnt > 0) {
     rw_lock_release(&inode->lock, RW_WRITER);
     return 0;
   }
@@ -536,4 +537,15 @@ bool inode_is_dir(struct inode* inode) {
   }
   rw_lock_release(&inode->lock, RW_READER);
   return is_dir;
+}
+
+bool inode_is_removed(struct inode* inode) {
+  if (inode == NULL) return true;
+  rw_lock_acquire(&inode->lock, RW_READER);
+  bool is_removed = false;
+  if (inode->data.magic == INODE_MAGIC) {
+    is_removed = inode->removed;
+  }
+  rw_lock_release(&inode->lock, RW_READER);
+  return is_removed;
 }

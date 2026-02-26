@@ -212,6 +212,9 @@ static int open(const char* file) {
     return -1;
   }
   ensure_user_byte(file);
+  if (file[0] == '\0') {
+    return -1;
+  }
   struct file* f = filesys_open(file, false);
   if (f == NULL) {
     return -1;

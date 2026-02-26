@@ -195,9 +195,6 @@ pid_t process_execute(const char* file_name) {
   /* Set child's TID and link it to its info block. */
   child_info->tid = tid;
   struct thread* child_thread = get_thread_by_tid(tid);
-  if (child_thread != NULL) {
-    child_thread->self_child_info = child_info;
-  }
 
   /* Add child to parent's list. */
   lock_acquire(&cur->pcb->child_lock);
@@ -216,6 +213,7 @@ static void start_process(void* file_name_) {
   struct thread* t = thread_current();
   struct intr_frame if_;
   bool success, pcb_success;
+  t->self_child_info = args->child_info;
 
   /* Allocate process control block */
   struct process* new_pcb = malloc(sizeof(struct process));
@@ -297,12 +295,13 @@ static void start_process(void* file_name_) {
     #ifdef VM
     spt_destroy(&t->pcb->spt);
     #endif
-    struct process* pcb_to_free = t->pcb;
-    t->pcb = NULL;
-    free(pcb_to_free);
     if (new_pcb->cwd != NULL) {
       dir_close(new_pcb->cwd);
     }
+    struct process* pcb_to_free = t->pcb;
+    t->pcb = NULL;
+    free(pcb_to_free);
+    
   }
 
   /* Clean up. Exit on failure or jump to userspace */
@@ -678,7 +677,6 @@ void process_exit(int status) {
     sema_up(&ci->join_sema); // In case parent is joining on this thread
     sema_up(&ci->wait_sema); // In case parent is waiting on forked child
   }
-
   /* Clean up PCB resources */
   pcb_cleanup(cur->pcb);
   cur->pcb = NULL;
@@ -790,6 +788,7 @@ bool load(const char* file_name, void (**eip)(void), void** esp, struct thread_a
   file = filesys_open(file_name, true);
   if (file == NULL) {
     printf("load: %s: open failed\n", file_name);
+    success = false;
     goto done;
   }
   /* Keep executable open in PCB so that writes remain denied for the lifetime of process. */
@@ -873,7 +872,9 @@ done:
   /* We arrive here whether the load is successful or not. */
   if (!success) {
     /* On failure, close the file we opened (if any). */
-    file_close(file);
+    if (file != NULL) {
+      file_close(file);
+    }
     if (t->pcb != NULL) {
       t->pcb->exe_file = NULL;
     }

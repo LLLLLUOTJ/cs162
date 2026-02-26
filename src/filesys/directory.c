@@ -51,7 +51,12 @@ struct dir* dir_open_root(void) {
 /* Opens and returns a new directory for the same inode as DIR.
    Returns a null pointer on failure. */
 struct dir* dir_reopen(struct dir* dir) {
-  return dir_open(inode_reopen(dir->inode));
+  struct inode* inode = inode_reopen(dir->inode);
+  if (inode_is_removed(inode)) {
+    inode_close(inode);
+    return NULL;
+  }
+  return dir_open(inode);
 }
 
 /* Destroys DIR and frees associated resources. */
@@ -145,7 +150,7 @@ bool dir_add(struct dir* dir, const char* name, block_sector_t inode_sector) {
   e.in_use = true;
   strlcpy(e.name, name, sizeof e.name);
   e.inode_sector = inode_sector;
-  success = inode_write_at(dir->inode, &e, sizeof e, ofs) == sizeof e;
+  success = inode_write_at(dir->inode, &e, sizeof e, ofs, true) == sizeof e;
 
 done:
   return success;
@@ -195,7 +200,7 @@ bool dir_remove(struct dir* dir, const char* name) {
 
   /* Erase directory entry. */
   e.in_use = false;
-  if (inode_write_at(dir->inode, &e, sizeof e, ofs) != sizeof e)
+  if (inode_write_at(dir->inode, &e, sizeof e, ofs, true) != sizeof e)
     goto done;
 
   /* Remove inode. */
