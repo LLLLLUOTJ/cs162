@@ -9,6 +9,7 @@ struct file {
   off_t pos;           /* Current position. */
   bool deny_write;     /* Has file_deny_write() been called? */
   int ref_count;      /* Reference count for shared file instances */
+  struct dir* dir;
 };
 
 
@@ -163,3 +164,11 @@ off_t file_tell(struct file* file) {
   return file->pos;
 }
 
+void file_insert_dir(struct file* file, struct dir* dir) {
+  file->dir = dir;
+}
+
+struct dir* file_get_dir(struct file* file) {
+  ASSERT(file != NULL);
+  return file->dir;
+}

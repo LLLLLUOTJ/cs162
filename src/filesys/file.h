@@ -5,7 +5,7 @@
 #include <stdbool.h>
 
 struct inode;
-
+struct dir;
 
 /* Opening and closing files. */
 struct file* file_open(struct inode*, bool executable);
@@ -28,5 +28,7 @@ void file_seek(struct file*, off_t);
 off_t file_tell(struct file*);
 off_t file_length(struct file*);
 
+void file_insert_dir(struct file* file, struct dir* dir);
+struct dir* file_get_dir(struct file* file);
 
 #endif /* filesys/file.h */

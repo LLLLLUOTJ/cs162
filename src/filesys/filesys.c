@@ -99,7 +99,7 @@ static struct dir* resolve_path(const char* path, char* file_name) {
       }
       
       dir_close(dir);
-      dir = dir_open(inode);
+      dir = dir_open(inode, 0);
       if (dir == NULL) {
           free(path_copy);
           return NULL;
@@ -190,7 +190,7 @@ static void do_format(void) {
   free_map_create();
   if (!dir_create(ROOT_DIR_SECTOR, 16))
     PANIC("root directory creation failed");
-  struct dir *root = dir_open(inode_open(ROOT_DIR_SECTOR));
+  struct dir *root = dir_open(inode_open(ROOT_DIR_SECTOR), 0);
   dir_add(root, ".", ROOT_DIR_SECTOR);
   dir_add(root, "..", ROOT_DIR_SECTOR);
   dir_close(root);
@@ -220,7 +220,7 @@ bool filesys_chdir(const char* name) {
       if (inode != NULL) {
           // Ensure it is a directory
           if (inode_is_dir(inode)) {
-              struct dir *next_dir = dir_open(inode);
+              struct dir *next_dir = dir_open(inode, 0);
               if (next_dir != NULL) {
                    struct process* pcb = thread_current()->pcb;
                    if (pcb) {
@@ -256,7 +256,7 @@ bool filesys_create_dir(const char* name) {
       if (free_map_allocate(1, &inode_sector)) {
            if (dir_create(inode_sector, 16)) {
                if (dir_add(dir, file_name, inode_sector)) {
-                   struct dir *new_dir = dir_open(inode_open(inode_sector));
+                   struct dir *new_dir = dir_open(inode_open(inode_sector), 0);
                    if (new_dir) {
                        dir_add(new_dir, ".", inode_sector);
                        dir_add(new_dir, "..", inode_get_inumber(dir_get_inode(dir)));
@@ -283,10 +283,17 @@ bool filesys_readdir(struct file* dir_file, char* name) {
     rw_lock_release(&filesys_lock, RW_READER);
     return false;
   }
-  struct dir* dir = dir_open(file_get_inode(dir_file));
+  struct dir* dir = file_get_dir(dir_file);
+  if (dir == NULL) {
+    dir = dir_open(file_get_inode(dir_file), file_tell(dir_file));
+    file_insert_dir(dir_file, dir);
+  }
   bool success = false;
   if (dir != NULL) {
     success = dir_readdir(dir, name);
+  }
+  if (success) {
+    file_seek(dir_file, dir_get_pos(dir));
   }
   rw_lock_release(&filesys_lock, RW_READER);
   return success;

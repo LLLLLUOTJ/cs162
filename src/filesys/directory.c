@@ -21,6 +21,10 @@ struct dir_entry {
   bool in_use;                 /* In use or free? */
 };
 
+off_t dir_get_pos(struct dir* dir) {
+  return dir->pos;
+}
+
 /* Creates a directory with space for ENTRY_CNT entries in the
    given SECTOR.  Returns true if successful, false on failure. */
 bool dir_create(block_sector_t sector, size_t entry_cnt) {
@@ -29,11 +33,11 @@ bool dir_create(block_sector_t sector, size_t entry_cnt) {
 
 /* Opens and returns the directory for the given INODE, of which
    it takes ownership.  Returns a null pointer on failure. */
-struct dir* dir_open(struct inode* inode) {
+struct dir* dir_open(struct inode* inode, int pos) {
   struct dir* dir = calloc(1, sizeof *dir);
   if (inode != NULL && dir != NULL) {
     dir->inode = inode;
-    dir->pos = 0;
+    dir->pos = pos;
     return dir;
   } else {
     inode_close(inode);
@@ -45,7 +49,7 @@ struct dir* dir_open(struct inode* inode) {
 /* Opens the root directory and returns a directory for it.
    Return true if successful, false on failure. */
 struct dir* dir_open_root(void) {
-  return dir_open(inode_open(ROOT_DIR_SECTOR));
+  return dir_open(inode_open(ROOT_DIR_SECTOR), 0);
 }
 
 /* Opens and returns a new directory for the same inode as DIR.
@@ -56,7 +60,7 @@ struct dir* dir_reopen(struct dir* dir) {
     inode_close(inode);
     return NULL;
   }
-  return dir_open(inode);
+  return dir_open(inode, dir->pos);
 }
 
 /* Destroys DIR and frees associated resources. */
@@ -179,7 +183,7 @@ bool dir_remove(struct dir* dir, const char* name) {
 
   /* Prevent deleting non-empty directories. */
   if (inode_is_dir(inode)) {
-      struct dir *target = dir_open(inode_reopen(inode));
+      struct dir *target = dir_open(inode_reopen(inode), 0);
       if (target) {
           struct dir_entry de;
           off_t off = 0;
@@ -254,7 +258,7 @@ bool dir_chdir(struct dir* current_dir, const char* dir) {
 
   if (dir_lookup(current_dir, dir, &inode)) {
     if (inode != NULL && inode_is_dir(inode)) {
-      new_dir = dir_open(inode); /* takes ownership of inode on success */
+      new_dir = dir_open(inode, 0); /* takes ownership of inode on success */
       if (new_dir != NULL) {
         struct process* pcb = thread_current()->pcb;
         if (pcb != NULL && pcb->cwd != NULL)
@@ -289,7 +293,7 @@ bool dir_create_dir(struct dir* current_dir, const char* dir) {
 
   bool created = dir_create(sector, 16);
   if (created) {
-    new_dir = dir_open(inode_open(sector));
+    new_dir = dir_open(inode_open(sector), 0);
     if (new_dir != NULL &&
         dir_add(new_dir, ".", sector) &&
         dir_add(new_dir, "..", inode_get_inumber(current_dir->inode)) &&
